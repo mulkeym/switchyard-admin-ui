@@ -100,12 +100,49 @@
     function targetNames() { return Object.keys(doc.targets || {}); }
     function clientNames() { return Object.keys(doc.llm_clients || {}); }
 
+    const ROUTE_TYPES = [
+      { value: "noop", label: "noop", hint: "test only", desc: "Returns a buffered OK and never calls a model. Use to smoke-test the proxy." },
+      { value: "passthrough", label: "passthrough", hint: "one backend", desc: "Every request goes to one target. Expose a single model under a local id." },
+      { value: "random", label: "random", hint: "A/B split", desc: "Weighted pick among targets. Use for A/B tests and cost experiments." },
+      { value: "llm_classifier", label: "llm_classifier", hint: "judge picks", desc: "A judge model chooses the target or tier for each request (capability, escalation, or custom)." },
+      { value: "stage_router", label: "stage_router", hint: "tool signals", desc: "Picks capable vs cheap from recent tool results. No judge on most turns." },
+    ];
+    const CLASSIFIER_MODES = [
+      { value: "capability", label: "capability", hint: "judge first", desc: "Judge the whole task, then call the chosen tier. Fail-open goes to strong." },
+      { value: "escalation", label: "escalation", hint: "try weak first", desc: "Call weak, then judge that answer. Latch to strong after enough escalate verdicts." },
+      { value: "custom", label: "custom", hint: "your schema", desc: "Your prompt and JSON schema pick among named targets." },
+    ];
+    const STAGE_PICKERS = [
+      { value: "efficient_first", label: "efficient_first", hint: "cost first", desc: "Stay on the cheap tier unless signals are confident. This is the calibrated default." },
+      { value: "capable_first", label: "capable_first", hint: "experimental", desc: "Prefer the strong tier. Experimental; no calibrated threshold." },
+    ];
+    const CLIENT_FORMATS = [
+      { value: "openai_chat", label: "openai_chat", hint: "Chat Completions", desc: "Upstream /v1/chat/completions (vLLM, llama.cpp, OpenRouter chat)." },
+      { value: "openai_responses", label: "openai_responses", hint: "Responses API", desc: "Upstream /v1/responses (OpenAI Responses / Codex-style)." },
+      { value: "anthropic_messages", label: "anthropic_messages", hint: "Anthropic", desc: "Upstream /v1/messages (Anthropic Messages)." },
+    ];
+    const OPTIONAL_BOOL = [
+      { value: "", label: "undeclared", desc: "Do not advertise this capability on GET /v1/models." },
+      { value: "true", label: "true", desc: "Advertise this capability as supported." },
+      { value: "false", label: "false", desc: "Advertise this capability as not supported." },
+    ];
+
     function selectHtml(value, options) {
-      return options.map((opt) => `<option value="${opt}" ${opt === value ? "selected" : ""}>${opt}</option>`).join("");
+      return options.map((opt) => {
+        const item = typeof opt === "string" ? { value: opt, label: opt } : opt;
+        const shown = item.hint ? `${item.label} — ${item.hint}` : item.label;
+        return `<option value="${escapeAttr(item.value)}" ${String(item.value) === String(value) ? "selected" : ""}>${escapeHtml(shown)}</option>`;
+      }).join("");
+    }
+
+    function optionHelp(options) {
+      return `<dl class="option-help">${options.map((opt) =>
+        `<div><dt><code>${escapeHtml(opt.value === "" ? "(blank)" : opt.value)}</code></dt><dd>${escapeHtml(opt.desc)}</dd></div>`
+      ).join("")}</dl>`;
     }
 
     function field(label, inner, desc) {
-      return `<div class="field"><label>${label}</label><div class="control">${inner}${desc ? `<p class="desc">${desc}</p>` : ""}</div></div>`;
+      return `<div class="field"><label>${label}</label><div class="control">${inner}${desc ? `<div class="desc">${desc}</div>` : ""}</div></div>`;
     }
 
     function typeNote(text) {
@@ -131,7 +168,7 @@
       wrap.className = "item stack";
       wrap.innerHTML = `
         ${field("Name", `<input data-k="name" value="${escapeAttr(name)}">`, "Local key for this client, e.g. openrouter. Targets select it; callers never see this name.")}
-        ${field("Format", `<select data-k="format">${selectHtml(client.format || "openai_chat", ["openai_chat", "openai_responses", "anthropic_messages"])}</select>`, "Upstream wire format. openai_chat is /v1/chat/completions, openai_responses is /v1/responses, anthropic_messages is /v1/messages. Not auto-detected.")}
+        ${field("Format", `<select data-k="format">${selectHtml(client.format || "openai_chat", CLIENT_FORMATS)}</select>`, optionHelp(CLIENT_FORMATS))}
         ${field("Base URL", `<input data-k="base_url" value="${escapeAttr(client.base_url || "")}">`, "Provider origin including any /v1 prefix, e.g. https://openrouter.ai/api/v1 or http://localhost:8000/v1.")}
         ${field("API key env", `<input data-k="api_key_env" value="${escapeAttr(client.api_key_env || "")}">`, "Name of the environment variable that holds the key, e.g. OPENROUTER_API_KEY. Leave empty for a local server that needs no auth. The key value is not stored here.")}
         ${field("Max retries", `<input data-k="max_retries" type="number" value="${client.max_retries ?? 2}">`, "Retries on transport failures, timeouts, 408, 429, and 5xx. Default 2, range 0–10.")}
@@ -194,10 +231,10 @@
       wrap.innerHTML = `
         ${field("Name", `<input data-k="name" value="${escapeAttr(name)}">`, "Local table name in the TOML file. Callers use Public id, not this.")}
         ${field("Public id", `<input data-k="id" value="${escapeAttr(route.id || "")}">`, "Value clients put in the request model field. Listed on GET /v1/models. Example: switchyard.")}
-        ${field("Type", `<select data-k="type">${selectHtml(route.type || "passthrough", ["noop", "passthrough", "random", "llm_classifier", "stage_router"])}</select>`, "Routing algorithm. Changing type swaps the fields below.")}
+        ${field("Type", `<select data-k="type">${selectHtml(route.type || "passthrough", ROUTE_TYPES)}</select>`, optionHelp(ROUTE_TYPES))}
         ${field("context_window", `<input data-k="context_window" value="${escapeAttr(route.context_window ?? "")}">`, "Optional token count advertised on GET /v1/models. Does not enforce a request limit.")}
-        ${field("tool_calling", `<select data-k="tool_calling">${selectHtml(String(route.tool_calling ?? ""), ["", "true", "false"])}</select>`, "Optional. Whether /v1/models claims this route supports tools. Blank means undeclared.")}
-        ${field("reasoning", `<select data-k="reasoning">${selectHtml(String(route.reasoning ?? ""), ["", "true", "false"])}</select>`, "Optional. Advertised to Codex as a reasoning model. Blank means non-reasoning.")}
+        ${field("tool_calling", `<select data-k="tool_calling">${selectHtml(String(route.tool_calling ?? ""), OPTIONAL_BOOL)}</select>`, optionHelp(OPTIONAL_BOOL))}
+        ${field("reasoning", `<select data-k="reasoning">${selectHtml(String(route.reasoning ?? ""), OPTIONAL_BOOL)}</select>`, optionHelp(OPTIONAL_BOOL))}
         <div data-extra></div>
         <button type="button" class="danger" data-del>Remove</button>`;
       const extra = wrap.querySelector("[data-extra]");
@@ -246,7 +283,7 @@
         const mode = route.mode || (route.escalation ? "escalation" : "capability");
         route.mode = mode;
         let html = typeNote("A judge model chooses among tiers. Capability predicts difficulty first. Escalation runs the weak model, then judges the actual answer. Custom uses your schema.")
-          + field("Mode", `<select data-k="mode">${selectHtml(mode, ["capability", "escalation", "custom"])}</select>`, "capability: classify then serve. escalation: serve weak, then maybe latch to strong. custom: route from a JSON verdict.")
+          + field("Mode", `<select data-k="mode">${selectHtml(mode, CLASSIFIER_MODES)}</select>`, optionHelp(CLASSIFIER_MODES))
           + field("Classifier target", `<select data-k="classifier_target">${t(route.classifier_target)}</select>`, "Target used only as the judge. It is not a destination callers can select.");
         if (mode === "custom") {
           applyCustomClassifierSample(route, targets, false);
@@ -280,7 +317,7 @@
         return typeNote("Scores recent tool results (errors, spinning, writes landing) and picks capable vs efficient without a judge on most turns.")
           + field("Capable target", `<select data-k="capable_target">${t(route.capable_target)}</select>`, "Tier for exploration, errors, and hard reasoning.")
           + field("Efficient target", `<select data-k="efficient_target">${t(route.efficient_target)}</select>`, "Tier for settled, mechanical turns.")
-          + field("Picker", `<select data-k="picker">${selectHtml(route.picker || "efficient_first", ["efficient_first", "capable_first"])}</select>`, "Default tier when signals are weak. efficient_first is cost-first. capable_first is experimental.")
+          + field("Picker", `<select data-k="picker">${selectHtml(route.picker || "efficient_first", STAGE_PICKERS)}</select>`, optionHelp(STAGE_PICKERS))
           + field("confidence_threshold", `<input data-k="confidence_threshold" value="${escapeAttr(route.confidence_threshold ?? 0.5)}">`, "How sure the signals must be before leaving the picker default. 0.5 is the usual starting point.")
           + field("recent_turn_window", `<input data-k="recent_turn_window" value="${escapeAttr(route.recent_turn_window ?? "")}">`, "How many trailing tool results feed the signals. Default 3 if unset.")
           + field("capable_system_prompt", `<textarea data-k="capable_system_prompt">${escapeHtml(route.capable_system_prompt || "")}</textarea>`, "Optional system prompt added when the capable tier serves.")

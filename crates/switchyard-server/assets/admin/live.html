@@ -22,39 +22,51 @@
     <p><button type="button" class="secondary" id="clear-logs">Clear logs</button> <span class="hint">Empties this table and resets dashboard counters for this process.</span></p>
     <section class="card">
       <h2>Active</h2>
-      <table class="data" id="active">
-        <thead>
-          <tr>
-            <th>Started</th>
-            <th>Route</th>
-            <th>Selected</th>
-            <th>Decision</th>
-            <th>In / cached / out</th>
-            <th>Payload</th>
-            <th>Prompt</th>
-          </tr>
-        </thead>
-        <tbody></tbody>
-      </table>
+      <div class="table-wrap">
+        <table class="data live" id="active">
+          <colgroup>
+            <col class="c-time"><col class="c-route"><col class="c-model">
+            <col class="c-decision"><col class="c-tokens"><col class="c-payload"><col class="c-prompt">
+          </colgroup>
+          <thead>
+            <tr>
+              <th>Started</th>
+              <th>Route</th>
+              <th>Selected</th>
+              <th>Decision</th>
+              <th>Tokens</th>
+              <th>Payload</th>
+              <th>Prompt</th>
+            </tr>
+          </thead>
+          <tbody></tbody>
+        </table>
+      </div>
     </section>
     <section class="card">
       <h2>Recent</h2>
-      <table class="data" id="recent">
-        <thead>
-          <tr>
-            <th>Time</th>
-            <th>ms</th>
-            <th>Status</th>
-            <th>Route</th>
-            <th>Selected</th>
-            <th>Decision</th>
-            <th>In / cached / out</th>
-            <th>Payload</th>
-            <th>Prompt</th>
-          </tr>
-        </thead>
-        <tbody></tbody>
-      </table>
+      <div class="table-wrap">
+        <table class="data live" id="recent">
+          <colgroup>
+            <col class="c-time"><col class="c-ms"><col class="c-status"><col class="c-route"><col class="c-model">
+            <col class="c-decision"><col class="c-tokens"><col class="c-payload"><col class="c-prompt">
+          </colgroup>
+          <thead>
+            <tr>
+              <th>Time</th>
+              <th>ms</th>
+              <th>Status</th>
+              <th>Route</th>
+              <th>Selected</th>
+              <th>Decision</th>
+              <th>Tokens</th>
+              <th>Payload</th>
+              <th>Prompt</th>
+            </tr>
+          </thead>
+          <tbody></tbody>
+        </table>
+      </div>
     </section>
   </div>
   <script src="/admin/app.js"></script>
@@ -84,22 +96,22 @@
             <td>${esc(when(r.finished_at || r.started_at))}</td>
             <td>${Math.round(r.duration_ms)}</td>
             <td>${r.status ?? "—"}</td>
-            <td><code>${esc(r.route)}</code></td>
-            <td><code>${esc(r.selected_model)}</code></td>
-            <td class="clip">${esc(r.rationale)}</td>
-            <td>${tokens(r)}</td>
-            <td class="clip">${esc(payload(r))}</td>
-            <td class="clip">${esc(r.prompt)}</td>
+            <td title="${esc(r.route)}"><code>${esc(r.route)}</code></td>
+            <td title="${esc(r.selected_model)}"><code>${esc(r.selected_model)}</code></td>
+            <td class="clip" title="${esc(r.rationale)}">${esc(r.rationale)}</td>
+            <td title="${esc(tokens(r))}">${esc(tokens(r))}</td>
+            <td class="clip" title="${esc(payload(r))}">${esc(payload(r))}</td>
+            <td class="clip" title="${esc(r.prompt)}">${esc(r.prompt)}</td>
           </tr>`;
         }
         return `<tr>
           <td>${esc(when(r.started_at))}</td>
-          <td><code>${esc(r.route)}</code></td>
-          <td><code>${esc(r.selected_model) || "…"}</code></td>
-          <td class="clip">${esc(r.rationale)}</td>
-          <td>${tokens(r)}</td>
-          <td class="clip">${esc(payload(r))}</td>
-          <td class="clip">${esc(r.prompt)}</td>
+          <td title="${esc(r.route)}"><code>${esc(r.route)}</code></td>
+          <td title="${esc(r.selected_model)}"><code>${esc(r.selected_model) || "…"}</code></td>
+          <td class="clip" title="${esc(r.rationale)}">${esc(r.rationale)}</td>
+          <td title="${esc(tokens(r))}">${esc(tokens(r))}</td>
+          <td class="clip" title="${esc(payload(r))}">${esc(payload(r))}</td>
+          <td class="clip" title="${esc(r.prompt)}">${esc(r.prompt)}</td>
         </tr>`;
       }).join("");
     }
