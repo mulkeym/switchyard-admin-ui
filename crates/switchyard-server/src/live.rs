@@ -4,8 +4,6 @@
 //! In-memory feed of in-flight and recent routed requests for the admin UI.
 
 use std::collections::{HashMap, VecDeque};
-use std::fs::OpenOptions;
-use std::io::Write;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Instant, SystemTime};
 
@@ -194,24 +192,6 @@ fn persist_finished(record: &LiveRequest) {
         completion_tokens = record.completion_tokens,
         "live request finished"
     );
-    let path = "/tmp/switchyard-admin/last-requests.jsonl";
-    let Ok(mut file) = OpenOptions::new().create(true).append(true).open(path) else {
-        return;
-    };
-    let line = serde_json::json!({
-        "kind": record.kind,
-        "prompt": record.prompt,
-        "selected_model": record.selected_model,
-        "prompt_tokens": record.prompt_tokens,
-        "cached_tokens": record.cached_tokens,
-        "completion_tokens": record.completion_tokens,
-        "messages": record.messages,
-        "tools": record.tools,
-        "context_chars": record.context_chars,
-        "system_chars": record.system_chars,
-        "tool_chars": record.tool_chars,
-    });
-    let _ = writeln!(file, "{line}");
 }
 
 fn truncate(text: &str) -> String {
