@@ -1,0 +1,42 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Switchyard admin</title>
+  <link rel="stylesheet" href="/admin/app.css">
+</head>
+<body>
+  <form class="login card" id="login-form">
+    <h1>Switchyard</h1>
+    <p class="hint">Operator console. First login is admin / password123, then you must set a new password.</p>
+    <label for="username">Username</label>
+    <input id="username" name="username" autocomplete="username" required>
+    <label for="password">Password</label>
+    <input id="password" name="password" type="password" autocomplete="current-password" required>
+    <p class="status err hidden" id="error"></p>
+    <p style="margin-top:1rem"><button type="submit">Sign in</button></p>
+  </form>
+  <script src="/admin/app.js"></script>
+  <script>
+    document.getElementById("login-form").addEventListener("submit", async (event) => {
+      event.preventDefault();
+      const errorEl = document.getElementById("error");
+      errorEl.classList.add("hidden");
+      try {
+        await api("/admin/api/login", {
+          method: "POST",
+          body: {
+            username: document.getElementById("username").value,
+            password: document.getElementById("password").value,
+          },
+        });
+        window.location.href = "/admin";
+      } catch (error) {
+        errorEl.textContent = error.message;
+        errorEl.classList.remove("hidden");
+      }
+    });
+  </script>
+</body>
+</html>

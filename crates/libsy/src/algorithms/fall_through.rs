@@ -390,7 +390,7 @@ fn session_id(request: &Request) -> Option<String> {
 
 fn default_decision_reason(_name: &str, winner: &Score) -> String {
     format!(
-        "fall-through selected {} (confidence {:.3})",
+        "selected {} (confidence {:.3})",
         winner.target, winner.confidence
     )
 }

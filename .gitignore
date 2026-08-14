@@ -143,6 +143,9 @@ swebench_runs*.json
 runs/**/*.*
 third party/**/*.*
 
+# Local Compose overrides (API keys, extra ports)
+compose.override.yaml
+
 # Scratch / local working files
 scratch/
 plans/

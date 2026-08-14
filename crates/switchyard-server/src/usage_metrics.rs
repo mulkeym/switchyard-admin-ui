@@ -10,6 +10,7 @@ use opentelemetry::{KeyValue, global};
 use switchyard_protocol::{LlmResponse, LlmResponseChunk, Response, Usage};
 
 use crate::SharedRoutingLog;
+use crate::live::LiveFeed;
 use crate::routing_log::RoutingLogContext;
 use crate::stats::{StatsAccumulator, TokenUsage};
 
@@ -21,6 +22,7 @@ pub(crate) fn observe(
     stats: StatsAccumulator,
     cache_eligible: f64,
     routing_log: Option<(SharedRoutingLog, RoutingLogContext)>,
+    live: Option<(LiveFeed, u64)>,
 ) -> Response {
     let Response {
         llm_response,
@@ -33,6 +35,9 @@ pub(crate) fn observe(
             record_terminal(&stats, &agg.usage, &model, started, cache_eligible);
             if let Some((log, context)) = routing_log {
                 log.append(context, &model, None, &agg.usage);
+            }
+            if let Some((feed, id)) = live.as_ref() {
+                feed.finish(*id, 200, Some(&agg.usage), started);
             }
             LlmResponse::Agg(agg)
         }
@@ -59,6 +64,9 @@ pub(crate) fn observe(
                     }
                     if failed {
                         record_stream_error(&stats, &model);
+                        if let Some((feed, id)) = live.clone() {
+                            feed.finish(id, 502, None, started);
+                        }
                     }
                     yield item;
                     if failed {
@@ -69,6 +77,9 @@ pub(crate) fn observe(
                 record_terminal(&stats, &usage, &model, started, cache_eligible);
                 if let Some((log, context)) = routing_log {
                     log.append(context, &model, None, &usage);
+                }
+                if let Some((feed, id)) = live.clone() {
+                    feed.finish(id, 200, Some(&usage), started);
                 }
             };
             LlmResponse::Stream(Box::pin(wrapped))

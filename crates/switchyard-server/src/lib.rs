@@ -3,7 +3,9 @@
 
 //! Rust HTTP server for libsy algorithms.
 
+mod admin;
 pub mod config;
+mod live;
 mod metrics;
 mod observability;
 mod response;
@@ -33,11 +35,13 @@ use axum::routing::{get, post};
 use axum::{Extension, Json, Router};
 use axum_server::tls_rustls::RustlsConfig;
 use libsy::{Algorithm, LibsyError};
-use parking_lot::Mutex;
+use parking_lot::{Mutex, RwLock};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use switchyard_llm_client::{ClientRouter, RunObservation, RunObserver, TranslatingLlmClient};
-use switchyard_protocol::{Decision, LlmClientError, Metadata, ModelId, Request, Usage};
+use switchyard_protocol::{
+    Decision, LlmClientError, Metadata, ModelId, Request, Usage, prompt_text,
+};
 use tokio::net::{TcpListener, TcpSocket};
 use tokio::task;
 use tracing::{Instrument, Level};
@@ -47,6 +51,7 @@ use switchyard_translation::{WireFormat, decode_request};
 use crate::response::into_http_response;
 use crate::stats::{StatsAccumulator, StatsSnapshot, prefix_probe, tracking_enabled_from_env};
 
+pub use admin::default_admin_users_path;
 pub use observability::{flush_observability, initialize_observability};
 
 /// Default TCP listen backlog used by the Rust server.
@@ -104,6 +109,7 @@ struct ModelCapabilities {
 }
 
 /// A registered algorithm route and its server-owned endpoint metadata.
+#[derive(Clone)]
 struct RouteEntry {
     algorithm: Arc<dyn Algorithm>,
     /// Resolves each offloaded call to the client configured for the target the algorithm
@@ -130,11 +136,14 @@ impl CountTokensTarget {
 /// Shared server state used by all endpoint handlers.
 #[derive(Clone)]
 pub struct ServerState {
-    routes: Arc<BTreeMap<ModelId, RouteEntry>>,
+    routes: Arc<RwLock<Arc<BTreeMap<ModelId, RouteEntry>>>>,
     metrics: prometheus::Registry,
     stats: StatsAccumulator,
     routing_log: Option<SharedRoutingLog>,
     track_cache_eligibility: bool,
+    admin: Option<admin::AdminRuntime>,
+    live: live::LiveFeed,
+    started: Instant,
 }
 
 #[derive(Clone)]
@@ -224,11 +233,14 @@ impl ServerState {
             entries.values().map(|entry| entry.algorithm.name()),
         );
         Ok(Self {
-            routes: Arc::new(entries),
+            routes: Arc::new(RwLock::new(Arc::new(entries))),
             metrics,
             stats,
             routing_log: None,
             track_cache_eligibility: tracking_enabled_from_env(),
+            admin: None,
+            live: live::LiveFeed::new(),
+            started: Instant::now(),
         })
     }
 
@@ -238,13 +250,63 @@ impl ServerState {
         Ok(self)
     }
 
-    /// Returns the route model IDs served by the configured algorithms.
-    pub fn models(&self) -> impl Iterator<Item = &str> {
-        self.routes.keys().map(ModelId::as_str)
+    /// Enables the `/admin` config UI. Creates the bootstrap user file when missing.
+    ///
+    /// Call this only when the process is about to listen. `--dry-run` must not
+    /// call it, so validation does not write `admin-users.json`.
+    pub fn with_admin(
+        mut self,
+        config_path: impl Into<PathBuf>,
+        users_path: impl Into<PathBuf>,
+        secure_cookie: bool,
+    ) -> ServerResult<Self> {
+        self.admin = Some(admin::AdminRuntime::bootstrap(
+            config_path.into(),
+            users_path.into(),
+            secure_cookie,
+        )?);
+        Ok(self)
     }
 
-    fn route_for_model(&self, model: &str) -> Option<&RouteEntry> {
-        self.routes.get(model)
+    /// Returns the route model IDs served by the configured algorithms.
+    pub fn models(&self) -> impl Iterator<Item = String> {
+        self.snapshot_routes()
+            .keys()
+            .map(|model| model.as_str().to_string())
+            .collect::<Vec<_>>()
+            .into_iter()
+    }
+
+    pub(crate) fn snapshot_routes(&self) -> Arc<BTreeMap<ModelId, RouteEntry>> {
+        self.routes.read().clone()
+    }
+
+    fn route_for_model(&self, model: &str) -> Option<RouteEntry> {
+        self.snapshot_routes().get(model).cloned()
+    }
+
+    pub(crate) fn replace_routes(&self, routes: Arc<BTreeMap<ModelId, RouteEntry>>) {
+        *self.routes.write() = routes;
+    }
+
+    pub(crate) fn admin(&self) -> Option<&admin::AdminRuntime> {
+        self.admin.as_ref()
+    }
+
+    pub(crate) fn live(&self) -> &live::LiveFeed {
+        &self.live
+    }
+
+    pub(crate) fn stats_snapshot(&self) -> crate::stats::StatsSnapshot {
+        self.stats.snapshot()
+    }
+
+    pub(crate) fn reset_stats(&self) {
+        self.stats.reset();
+    }
+
+    pub(crate) fn uptime(&self) -> Duration {
+        self.started.elapsed()
     }
 }
 
@@ -471,6 +533,9 @@ pub fn build_switchyard_router(state: ServerState) -> Router {
     if state.routing_log.is_some() {
         router = router.route("/v1/routing/session-stats", get(get_session_stats));
     }
+    if state.admin.is_some() {
+        router = router.merge(admin::router());
+    }
     router
         .fallback(not_found)
         .layer(DefaultBodyLimit::max(DEFAULT_MAX_REQUEST_BODY_BYTES))
@@ -647,7 +712,7 @@ fn resolve_route(
     metadata: Metadata,
     body: Value,
     wire_format: WireFormat,
-) -> std::result::Result<(&RouteEntry, Request), Response> {
+) -> std::result::Result<(RouteEntry, Request), Response> {
     let llm_request = decode_request(wire_format, &body)
         .map_err(|error| invalid_body_error(error.to_string()))?;
     let requested_model = llm_request
@@ -691,6 +756,29 @@ async fn handle_llm_request(
         Ok(resolved) => resolved,
         Err(response) => return response,
     };
+    let prompt = prompt_text(&request.llm_request);
+    let (system_chars, tool_chars) = request
+        .raw_request
+        .as_ref()
+        .map(body_part_chars)
+        .unwrap_or((0, 0));
+    let live_id = state.live().begin(
+        request.llm_request.model.as_deref().unwrap_or(""),
+        &prompt,
+        request.llm_request.stream,
+        live::RequestShape {
+            kind: live::request_kind(&prompt).to_string(),
+            messages: u32::try_from(request.llm_request.messages.len()).unwrap_or(u32::MAX),
+            tools: u32::try_from(request.llm_request.tools.len()).unwrap_or(u32::MAX),
+            context_chars: request
+                .raw_request
+                .as_ref()
+                .map(|body| body.to_string().len() as u64)
+                .unwrap_or(0),
+            system_chars,
+            tool_chars,
+        },
+    );
     let algorithm = Arc::clone(&route.algorithm);
     let client_router = route.target_clients.clone();
     let observer = stats_observer(
@@ -700,7 +788,10 @@ async fn handle_llm_request(
     let (trace, response) =
         match switchyard_llm_client::run(algorithm, client_router, request, Some(observer)).await {
             Ok(result) => result,
-            Err(error) => return algorithm_error(error),
+            Err(error) => {
+                state.live().finish(live_id, 502, None, started.0);
+                return algorithm_error(error);
+            }
         };
     // Metrics, response body, and routing header all read the same decision, so
     // the model they name can never disagree. An empty trace leaves the body with
@@ -715,6 +806,12 @@ async fn handle_llm_request(
                     .prefix_eligibility(decision.selected_model_id(), probe)
             })
             .unwrap_or(0.0);
+        state.live().set_decision(
+            live_id,
+            decision.selected_model_id(),
+            decision.reasoning(),
+        );
+        let live = Some((state.live().clone(), live_id));
         usage_metrics::observe(
             response,
             decision.selected_model_id(),
@@ -722,8 +819,10 @@ async fn handle_llm_request(
             state.stats,
             cache_eligible,
             state.routing_log.zip(routing_log_context),
+            live,
         )
     } else {
+        state.live().finish(live_id, 200, None, started.0);
         response
     };
 
@@ -736,6 +835,35 @@ async fn handle_llm_request(
         attach_routing_headers(&mut response, decision);
     }
     response
+}
+
+/// Character counts for the system message(s) and tool schemas on the inbound body.
+fn body_part_chars(body: &Value) -> (u64, u64) {
+    let system_chars = body
+        .get("messages")
+        .and_then(Value::as_array)
+        .map(|messages| {
+            messages
+                .iter()
+                .filter(|message| message.get("role").and_then(Value::as_str) == Some("system"))
+                .map(|message| json_chars(message.get("content")))
+                .sum()
+        })
+        .unwrap_or(0);
+    let tool_chars = body
+        .get("tools")
+        .and_then(Value::as_array)
+        .map(|tools| tools.iter().map(|tool| tool.to_string().len() as u64).sum())
+        .unwrap_or(0);
+    (system_chars, tool_chars)
+}
+
+fn json_chars(value: Option<&Value>) -> u64 {
+    match value {
+        Some(Value::String(text)) => text.len() as u64,
+        Some(other) => other.to_string().len() as u64,
+        None => 0,
+    }
 }
 
 // Request metadata held until the terminal response determines the event level.
@@ -1011,9 +1139,9 @@ fn error_response(
 }
 
 async fn models(State(state): State<ServerState>) -> Json<Value> {
+    let routes = state.snapshot_routes();
     Json(model_list_payload(
-        state
-            .routes
+        routes
             .iter()
             .map(|(model, entry)| (model.as_str(), entry.capabilities)),
     ))
@@ -1217,7 +1345,10 @@ fn startup_banner(options: &ServerRunOptions, state: &ServerState, color: bool) 
     let request_url = request_url_for_addr(scheme, options.addr);
     let routes = state.models().collect::<Vec<_>>();
     let route_list = routes.join(", ");
-    let example_model = routes.first().copied().unwrap_or("switchyard/route");
+    let example_model = routes
+        .first()
+        .map(String::as_str)
+        .unwrap_or("switchyard/route");
     let example_body = json!({
         "model": example_model,
         "messages": [{"role": "user", "content": "Hello from Switchyard"}],
@@ -1229,7 +1360,7 @@ fn startup_banner(options: &ServerRunOptions, state: &ServerState, color: bool) 
         render_startup_banner_art(color),
         listen_url,
         route_list,
-        endpoint_listing(state.routing_log.is_some()),
+        endpoint_listing(state.routing_log.is_some(), state.admin.is_some()),
         example_url,
         example_body,
     )
@@ -1286,7 +1417,7 @@ fn shell_quote(value: &str) -> String {
     format!("'{}'", value.replace('\'', "'\\''"))
 }
 
-fn endpoint_listing(has_routing_log: bool) -> String {
+fn endpoint_listing(has_routing_log: bool, has_admin: bool) -> String {
     let mut endpoints = vec![
         "  POST /v1/chat/completions    OpenAI Chat Completions",
         "  POST /v1/messages            Anthropic Messages",
@@ -1300,6 +1431,9 @@ fn endpoint_listing(has_routing_log: bool) -> String {
     ];
     if has_routing_log {
         endpoints.push("  GET  /v1/routing/session-stats");
+    }
+    if has_admin {
+        endpoints.push("  GET  /admin                   config UI (authenticated)");
     }
     endpoints.join("\n")
 }

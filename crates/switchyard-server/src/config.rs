@@ -41,7 +41,10 @@ pub fn load_server_state(path: impl AsRef<Path>) -> ServerResult<ServerState> {
     })
 }
 
-fn server_state_from_toml(toml: &str) -> ServerResult<ServerState> {
+/// Builds server state from a TOML deployment string.
+///
+/// Used by `--dry-run` and by `/admin/api/config/validate` and `apply`.
+pub fn server_state_from_toml(toml: &str) -> ServerResult<ServerState> {
     let config: ServerConfig = toml::from_str(toml)
         .map_err(|error| ServerError::new(format!("failed to parse TOML: {error}")))?;
     config.build()
@@ -1093,6 +1096,7 @@ target = "weak"
                 "switchyard/passthrough",
                 "switchyard/random",
             ]
+            .map(str::to_string)
         );
         Ok(())
     }
@@ -1357,7 +1361,7 @@ target = "smart"
         let state = server_state_from_toml(SAME_MODEL_TWO_ROUTES)?;
         assert_eq!(
             state.models().collect::<Vec<_>>(),
-            ["switchyard/fast", "switchyard/smart"]
+            ["switchyard/fast", "switchyard/smart"].map(str::to_string)
         );
         Ok(())
     }

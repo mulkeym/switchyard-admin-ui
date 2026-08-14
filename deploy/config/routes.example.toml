@@ -1,0 +1,56 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Copy to routes.toml and point base_url at your models.
+# From Compose, the host machine is http://host.docker.internal:<port>/v1
+
+schema_version = 1
+
+[llm_clients.vllm]
+format = "openai_chat"
+base_url = "http://host.docker.internal:8000/v1"
+
+[llm_clients.llama-small]
+format = "openai_chat"
+base_url = "http://host.docker.internal:8081/v1"
+
+[targets.strong]
+id = "cyankiwi/gemma-4-26B-A4B-it-AWQ-4bit"
+llm_client = "vllm"
+
+[targets.weak]
+id = "gemma4-E4B-it-abliterated.Q4_K_M.gguf"
+llm_client = "llama-small"
+
+[routes.route]
+id = "switchyard"
+type = "llm_classifier"
+tool_calling = true
+reasoning = true
+mode = "custom"
+classifier_target = "weak"
+prompt = """
+You evaluate prompts and select which model type should be used to process it.
+Pick weak for routine edits, reads, and follow-through.
+Pick strong for hard reasoning, ambiguous design, or recovery from errors.
+Return JSON matching the response schema supplied with the request.
+"""
+targets = ["strong", "weak"]
+default_target = "strong"
+response_schema = """
+{
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["target"],
+  "properties": {
+    "target": {
+      "type": "string",
+      "enum": ["strong", "weak"]
+    }
+  }
+}
+"""
+
+[routes.route.policy]
+type = "target_selector"
+selector = "/target"

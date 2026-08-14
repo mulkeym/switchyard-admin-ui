@@ -59,6 +59,17 @@ cargo install --locked switchyard-server
 switchyard-server --config routes.toml
 ```
 
+Pass `--admin` to serve a username/password config UI at `/admin`. The first
+boot creates `admin-users.json` next to the deployment file with `admin` /
+`password123`; that session must set a new password before it can read or apply
+config. API keys still come from environment variables named in the TOML.
+
+```bash
+switchyard-server --config routes.toml --admin
+```
+
+A container image and Compose file live at the repo root (`Dockerfile`, `compose.yaml`). See `deploy/README.md`.
+
 Ctrl+C and Unix `SIGTERM` stop new connections and allow active requests to drain for up to
 `--shutdown-timeout` (30 seconds by default) before they are terminated.
 

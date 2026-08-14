@@ -1,0 +1,118 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Dashboard — Switchyard admin</title>
+  <link rel="stylesheet" href="/admin/app.css">
+</head>
+<body>
+  <div class="wrap">
+    <header class="top">
+      <h1>Switchyard admin</h1>
+      <nav>
+        <a href="/admin/dashboard" class="active">Dashboard</a>
+        <a href="/admin/live">Live</a>
+        <a href="/admin">Deployment</a>
+        <a href="/admin/users">Users</a>
+        <a href="#" id="logout">Sign out</a>
+      </nav>
+    </header>
+    <p class="lede">Prompt totals add every inbound call, not just the line you typed. Open WebUI also sends hidden title, tag, and follow-up requests after a chat. Cached tokens are llama.cpp prefix cache, not new words. Judge tokens stay in the Judge section.</p>
+    <p><button type="button" class="secondary" id="clear-logs">Clear logs</button> <span class="hint">Resets these counters and the live request list.</span></p>
+    <div class="metrics" id="kpis"></div>
+    <section class="card">
+      <h2>Model health</h2>
+      <table class="data" id="models">
+        <thead>
+          <tr>
+            <th>Model</th>
+            <th>Calls</th>
+            <th>Errors</th>
+            <th>Prompt</th>
+            <th>Out</th>
+            <th>Total</th>
+            <th>p50 ms</th>
+            <th>p99 ms</th>
+          </tr>
+        </thead>
+        <tbody></tbody>
+      </table>
+    </section>
+    <section class="card">
+      <h2>Judge</h2>
+      <p class="lede" id="judge"></p>
+    </section>
+  </div>
+  <script src="/admin/app.js"></script>
+  <script>
+    function fmt(n, d = 0) {
+      if (n == null || Number.isNaN(n)) return "—";
+      return Number(n).toLocaleString(undefined, { maximumFractionDigits: d });
+    }
+    function kpi(label, value, note) {
+      return `<article class="kpi"><h3>${label}</h3><p class="kpi-value">${value}</p>${note ? `<p class="desc">${note}</p>` : ""}</article>`;
+    }
+    async function refresh() {
+      const data = await api("/admin/api/dashboard");
+      const h = data.health.status;
+      const hours = data.forecast.sample_hours;
+      const tot = data.stats.total_tokens || {};
+      const reqs = data.stats.total_requests || 0;
+      const avg = reqs ? (tot.total || 0) / reqs : 0;
+      const sampleMin = hours * 60;
+      const paceNote = sampleMin < 30
+        ? `burst pace from ${fmt(sampleMin, 0)} min — not a daily forecast`
+        : `${fmt(data.forecast.tokens_per_hour, 0)} tok/h over ${fmt(hours, 1)} h`;
+      const avgPrompt = reqs ? (tot.prompt || 0) / reqs : 0;
+      const avgOut = reqs ? (tot.completion || 0) / reqs : 0;
+      const cards = [
+        kpi("Health", h, `${fmt(data.health.error_rate * 100, 1)}% error · ${data.health.active_requests} in flight`),
+        kpi("Requests", fmt(reqs), `${fmt(data.forecast.requests_per_hour, 1)} / hour`),
+        kpi("Prompt / request", fmt(avgPrompt, 0), `${fmt(tot.prompt)} total across ${fmt(reqs)} calls · ${fmt(tot.cached || 0)} cached`),
+        kpi("Completion / request", fmt(avgOut, 0), `${fmt(tot.completion)} total generated`),
+        kpi("Per request", fmt(avg, 0), `${fmt(tot.total)} billed in+out`),
+        kpi("Uptime", fmt(data.uptime_secs / 60, 1) + " min", paceNote),
+      ];
+      if (sampleMin >= 30) {
+        cards.push(
+          kpi("Next 24h", fmt(data.forecast.tokens_next_24h, 0), "if this pace holds"),
+          kpi("Next 30d", fmt(data.forecast.tokens_next_30d, 0), "linear projection"),
+        );
+      }
+      document.getElementById("kpis").innerHTML = cards.join("");
+      const body = document.querySelector("#models tbody");
+      body.innerHTML = "";
+      const models = data.stats.models || {};
+      for (const [name, row] of Object.entries(models)) {
+        body.innerHTML += `<tr>
+          <td><code>${name}</code></td>
+          <td>${fmt(row.calls)}</td>
+          <td>${fmt(row.errors)}</td>
+          <td>${fmt(row.prompt_tokens)}</td>
+          <td>${fmt(row.completion_tokens)}</td>
+          <td>${fmt(row.total_tokens)}</td>
+          <td>${fmt(row.total_latency.p50_ms, 0)}</td>
+          <td>${fmt(row.total_latency.p99_ms, 0)}</td>
+        </tr>`;
+      }
+      if (!Object.keys(models).length) {
+        body.innerHTML = `<tr><td colspan="8" class="desc">No routed calls yet.</td></tr>`;
+      }
+      const judge = data.stats.classifier || {};
+      document.getElementById("judge").textContent =
+        `${fmt(judge.total_requests)} judge calls, ${fmt(judge.total_errors)} errors, ${fmt((judge.total_tokens && judge.total_tokens.prompt) || 0)} prompt + ${fmt((judge.total_tokens && judge.total_tokens.completion) || 0)} completion. Not included in the headline token cards.`;
+    }
+    (async () => {
+      await requireSession();
+      document.getElementById("logout").addEventListener("click", (e) => { e.preventDefault(); logout(); });
+      document.getElementById("clear-logs").addEventListener("click", async () => {
+        await api("/admin/api/live/reset", { method: "POST" });
+        await refresh();
+      });
+      await refresh();
+      setInterval(refresh, 3000);
+    })();
+  </script>
+</body>
+</html>

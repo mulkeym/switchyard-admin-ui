@@ -70,6 +70,8 @@ switchyard-server --config <deployment.toml> [options]
 | `--routing-log-file PATH` | None | Append durable per-request routing records to this JSONL file. |
 | `--tls-cert PATH` | None | PEM certificate path; requires `--tls-key`. |
 | `--tls-key PATH` | None | PEM private-key path; requires `--tls-cert`. |
+| `--admin` | Off | Serve the `/admin` config UI and write APIs. Off by default. |
+| `--admin-users PATH` | `<config-dir>/admin-users.json` | Local operator user file. Requires `--admin`. |
 | `-h, --help` | — | Print command help. |
 | `-V, --version` | — | Print the server version. |
 

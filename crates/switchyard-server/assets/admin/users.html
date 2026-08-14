@@ -1,0 +1,107 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Users — Switchyard admin</title>
+  <link rel="stylesheet" href="/admin/app.css">
+</head>
+<body>
+  <div class="wrap">
+    <header class="top">
+      <h1>Switchyard admin</h1>
+      <nav>
+        <a href="/admin/dashboard">Dashboard</a>
+        <a href="/admin/live">Live</a>
+        <a href="/admin">Deployment</a>
+        <a href="/admin/users" class="active">Users</a>
+        <a href="#" id="logout">Sign out</a>
+      </nav>
+    </header>
+    <section class="card">
+      <h2>Operators</h2>
+      <p class="lede">Local accounts for this admin UI only. They do not affect LLM API callers. Every user can edit the deployment. You cannot delete your own account or the last remaining user.</p>
+      <div class="list" id="users"></div>
+    </section>
+    <section class="card">
+      <h2>Add user</h2>
+      <div class="row">
+        <div>
+          <label for="new-user">Username</label>
+          <input id="new-user">
+        </div>
+        <div>
+          <label for="new-pass">Password</label>
+          <input id="new-pass" type="password">
+        </div>
+      </div>
+      <p class="hint">At least 12 characters. Not the bootstrap password.</p>
+      <p><button type="button" id="add-user">Create user</button></p>
+      <p class="status" id="status"></p>
+    </section>
+  </div>
+  <script src="/admin/app.js"></script>
+  <script>
+    let me = null;
+    async function refresh() {
+      const data = await api("/admin/api/users");
+      const root = document.getElementById("users");
+      root.innerHTML = "";
+      for (const user of data.users) {
+        const row = document.createElement("div");
+        row.className = "item";
+        row.innerHTML = `<div><code>${user.username}</code> <span class="hint">${user.auth_source}</span></div>`;
+        const del = document.createElement("button");
+        del.className = "danger";
+        del.textContent = "Delete";
+        del.disabled = user.username === me.username;
+        del.addEventListener("click", async () => {
+          try {
+            await api("/admin/api/users/" + encodeURIComponent(user.username), { method: "DELETE" });
+            setStatus("Deleted " + user.username, true);
+            await refresh();
+          } catch (error) {
+            setStatus(error.message, false);
+          }
+        });
+        row.appendChild(del);
+        root.appendChild(row);
+      }
+    }
+    function setStatus(text, ok) {
+      const el = document.getElementById("status");
+      el.textContent = text;
+      el.className = "status " + (ok ? "ok" : "err");
+    }
+    (async () => {
+      me = await requireSession();
+      if (me.must_change_password) {
+        window.location.href = "/admin";
+        return;
+      }
+      document.getElementById("logout").addEventListener("click", (event) => {
+        event.preventDefault();
+        logout();
+      });
+      document.getElementById("add-user").addEventListener("click", async () => {
+        try {
+          await api("/admin/api/users", {
+            method: "POST",
+            body: {
+              username: document.getElementById("new-user").value,
+              password: document.getElementById("new-pass").value,
+            },
+          });
+          document.getElementById("new-user").value = "";
+          document.getElementById("new-pass").value = "";
+          setStatus("User created", true);
+          await refresh();
+        } catch (error) {
+          setStatus(error.message, false);
+        }
+      });
+      await refresh();
+    })();
+  </script>
+</body>
+</html>

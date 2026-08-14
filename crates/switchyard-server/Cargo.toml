@@ -17,6 +17,7 @@ keywords = ["llm", "proxy", "routing", "openai", "anthropic"]
 publish = ["crates-io"]
 
 [dependencies]
+argon2 = { version = "0.5", features = ["std"] }
 async-stream.workspace = true
 async-trait.workspace = true
 axum = "0.8"
@@ -32,6 +33,8 @@ opentelemetry-prometheus = "0.32"
 opentelemetry_sdk = { version = "0.32", default-features = false, features = ["metrics", "trace"] }
 parking_lot.workspace = true
 prometheus = "0.14"
+rand.workspace = true
+rust-embed = "8"
 serde.workspace = true
 toml = "1.1"
 switchyard-llm-client.workspace = true

@@ -834,6 +834,7 @@ impl LlmTaskClassifier {
         Ok(Self {
             route: FallThrough::<State>::new_with_state(targets)
                 .with_name(ALGORITHM_NAME)
+                .with_decision_reason(classifier_decision_reason)
                 .with_classifier(esc),
             inner,
         })
@@ -859,7 +860,9 @@ impl LlmTaskClassifier {
         // Affinity comes first so a retained assignment short-circuits the judge call.
         // Note: when this classifier is embedded inside another cascade (e.g. StageRouter)
         // the affinity processor never fires — only the inner score() is called.
-        let mut route = FallThrough::<State>::new_with_state(targets).with_name(ALGORITHM_NAME);
+        let mut route = FallThrough::<State>::new_with_state(targets)
+            .with_name(ALGORITHM_NAME)
+            .with_decision_reason(classifier_decision_reason);
         if config.session_affinity {
             let affinity = if config.message_hash_fallback {
                 AffinityRouter::new().with_message_hash_fallback()
@@ -879,6 +882,19 @@ impl LlmTaskClassifier {
                 .with_classifier(Arc::new(fallback)),
             inner,
         })
+    }
+}
+
+/// Live-view and rationale text for a successful judge pick.
+/// Zero confidence is [`DefaultTarget`], not a judge verdict.
+fn classifier_decision_reason(_name: &str, winner: &Score) -> String {
+    if winner.confidence == 0.0 {
+        format!("defaulted to {}", winner.target)
+    } else {
+        format!(
+            "judge selected {} (confidence {:.3})",
+            winner.target, winner.confidence
+        )
     }
 }
 
@@ -1128,6 +1144,12 @@ mod tests {
             trace.last().map(|d| d.selected_model_id().as_str()),
             Some("capable")
         );
+        assert!(
+            trace
+                .last()
+                .and_then(|decision| decision.reasoning())
+                .is_some_and(|reasoning| reasoning.contains("defaulted to capable"))
+        );
         assert_eq!(
             response.llm_response.as_agg().map(completion_text),
             Some("answer from capable".to_string())
@@ -1156,6 +1178,26 @@ mod tests {
                 ("judge".to_string(), false),
                 ("efficient".to_string(), true),
             ]
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn classifier_decision_reason_names_the_judge_not_fall_through() -> Result<()> {
+        let router = router()?;
+        let recorder = Arc::new(Recorder::default());
+        let (trace, _) = test_drive(router, classify_request(), recorder.serve()).await?;
+        let reasoning = trace
+            .last()
+            .and_then(|decision| decision.reasoning())
+            .unwrap_or("");
+        assert!(
+            reasoning.contains("judge selected efficient"),
+            "expected judge-facing rationale, got {reasoning:?}"
+        );
+        assert!(
+            !reasoning.contains("fall-through"),
+            "fall-through is an internal composition name, not a user-facing decision"
         );
         Ok(())
     }
@@ -1826,7 +1868,9 @@ mod tests {
             trace
                 .last()
                 .and_then(|decision| decision.reasoning())
-                .is_some_and(|reasoning| reasoning.contains("routing tier: weak"))
+                .is_some_and(|reasoning| {
+                    reasoning.contains("judge selected") && reasoning.contains("routing tier: weak")
+                })
         );
         assert_eq!(
             response.llm_response.as_agg().map(completion_text),

@@ -39,6 +39,7 @@ nav:
 exclude_docs: |
   internal/**
   research/**
+  superpowers/**
   vllm-serve-hidden-state.md
 
 theme:

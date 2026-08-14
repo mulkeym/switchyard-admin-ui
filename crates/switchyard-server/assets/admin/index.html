@@ -1,0 +1,488 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Deployment — Switchyard admin</title>
+  <link rel="stylesheet" href="/admin/app.css">
+</head>
+<body>
+  <div class="wrap">
+    <header class="top">
+      <h1>Switchyard admin</h1>
+      <nav>
+        <a href="/admin/dashboard">Dashboard</a>
+        <a href="/admin/live">Live</a>
+        <a href="/admin" class="active">Deployment</a>
+        <a href="/admin/users" id="users-link">Users</a>
+        <a href="#" id="logout">Sign out</a>
+      </nav>
+    </header>
+
+    <section class="card hidden" id="password-gate">
+      <h2>Change the bootstrap password</h2>
+      <p class="hint">You cannot edit the deployment until this password is replaced.</p>
+      <label for="current-pass">Current password</label>
+      <input id="current-pass" type="password">
+      <label for="new-pass">New password</label>
+      <input id="new-pass" type="password">
+      <p><button type="button" id="save-pass">Update password</button></p>
+      <p class="status" id="pass-status"></p>
+    </section>
+
+    <div id="editor" class="hidden">
+      <div class="tabs">
+        <button type="button" id="tab-forms" class="active">Forms</button>
+        <button type="button" id="tab-toml">TOML</button>
+      </div>
+      <div class="relate">
+        <article>
+          <h3>1. LLM client</h3>
+          <p>How Switchyard reaches a provider (URL, API format, key env var). Shared by many targets.</p>
+        </article>
+        <div class="arrow" aria-hidden="true">→</div>
+        <article>
+          <h3>2. Target</h3>
+          <p>One upstream model on a client. Routes pick targets by this local name.</p>
+        </article>
+        <div class="arrow" aria-hidden="true">→</div>
+        <article>
+          <h3>3. Route</h3>
+          <p>The model id your app or agent sends. An algorithm then chooses a target.</p>
+        </article>
+      </div>
+      <p class="lede">Build bottom-up: add a client, hang targets on it, then expose a route. Apply writes the file and reloads without a restart.</p>
+      <p class="status err hidden" id="parse-error"></p>
+      <div id="forms">
+        <section class="card">
+          <h2>LLM clients</h2>
+          <p class="lede">This panel is the connection to OpenRouter, vLLM, NIM, or any other backend. Targets below point here. Secrets stay in the environment; you only name the variable.</p>
+          <div class="list" id="client-list"></div>
+          <p><button type="button" class="secondary" id="add-client">Add client</button></p>
+        </section>
+        <section class="card">
+          <h2>Targets</h2>
+          <p class="lede">This panel is one model sitting on a client. Routes refer to the local name. The upstream model id is what the provider actually receives.</p>
+          <div class="list" id="target-list"></div>
+          <p><button type="button" class="secondary" id="add-target">Add target</button></p>
+        </section>
+        <section class="card">
+          <h2>Routes</h2>
+          <p class="lede">This panel is what callers see. Claude, Codex, or curl put the public id in <code>model</code>. The type decides which target from the panel above actually runs. Strong/weak are roles here, not fixed model properties.</p>
+          <div class="list" id="route-list"></div>
+          <p><button type="button" class="secondary" id="add-route">Add route</button></p>
+        </section>
+      </div>
+      <div id="toml-wrap" class="hidden">
+        <p class="lede">This tab is the same three panels as one file. Apply sends this text to the server. If the tabs disagree, believe this one.</p>
+        <textarea id="toml" spellcheck="false"></textarea>
+      </div>
+    </div>
+  </div>
+  <div class="apply hidden" id="apply-bar">
+    <button type="button" class="secondary" id="validate">Validate</button>
+    <button type="button" id="apply">Apply &amp; reload</button>
+    <span class="hint">Validate uses the same loader as --dry-run. Apply writes the file and swaps live routes.</span>
+    <span class="status" id="apply-status"></span>
+  </div>
+  <script src="/admin/app.js"></script>
+  <script src="/admin/editor.js"></script>
+  <script>
+    let doc = emptyDocument();
+    let session = null;
+
+    function setApply(text, ok) {
+      const el = document.getElementById("apply-status");
+      el.textContent = text || "";
+      el.className = "status " + (ok === true ? "ok" : ok === false ? "err" : "");
+    }
+
+    function targetNames() { return Object.keys(doc.targets || {}); }
+    function clientNames() { return Object.keys(doc.llm_clients || {}); }
+
+    function selectHtml(value, options) {
+      return options.map((opt) => `<option value="${opt}" ${opt === value ? "selected" : ""}>${opt}</option>`).join("");
+    }
+
+    function field(label, inner, desc) {
+      return `<div class="field"><label>${label}</label><div class="control">${inner}${desc ? `<p class="desc">${desc}</p>` : ""}</div></div>`;
+    }
+
+    function typeNote(text) {
+      return `<p class="type-note">${text}</p>`;
+    }
+
+    function render() {
+      renderClients();
+      renderTargets();
+      renderRoutes();
+    }
+
+    function renderClients() {
+      const root = document.getElementById("client-list");
+      root.innerHTML = "";
+      for (const [name, client] of Object.entries(doc.llm_clients)) {
+        root.appendChild(clientCard(name, client));
+      }
+    }
+
+    function clientCard(name, client) {
+      const wrap = document.createElement("div");
+      wrap.className = "item stack";
+      wrap.innerHTML = `
+        ${field("Name", `<input data-k="name" value="${escapeAttr(name)}">`, "Local key for this client, e.g. openrouter. Targets select it; callers never see this name.")}
+        ${field("Format", `<select data-k="format">${selectHtml(client.format || "openai_chat", ["openai_chat", "openai_responses", "anthropic_messages"])}</select>`, "Upstream wire format. openai_chat is /v1/chat/completions, openai_responses is /v1/responses, anthropic_messages is /v1/messages. Not auto-detected.")}
+        ${field("Base URL", `<input data-k="base_url" value="${escapeAttr(client.base_url || "")}">`, "Provider origin including any /v1 prefix, e.g. https://openrouter.ai/api/v1 or http://localhost:8000/v1.")}
+        ${field("API key env", `<input data-k="api_key_env" value="${escapeAttr(client.api_key_env || "")}">`, "Name of the environment variable that holds the key, e.g. OPENROUTER_API_KEY. Leave empty for a local server that needs no auth. The key value is not stored here.")}
+        ${field("Max retries", `<input data-k="max_retries" type="number" value="${client.max_retries ?? 2}">`, "Retries on transport failures, timeouts, 408, 429, and 5xx. Default 2, range 0–10.")}
+        <button type="button" class="danger" data-del>Remove</button>`;
+      bindObject(wrap, () => doc.llm_clients, name, (next, prev) => {
+        if (next !== prev) {
+          doc.llm_clients[next] = doc.llm_clients[prev];
+          delete doc.llm_clients[prev];
+        }
+      });
+      return wrap;
+    }
+
+    function renderTargets() {
+      const root = document.getElementById("target-list");
+      root.innerHTML = "";
+      for (const [name, target] of Object.entries(doc.targets)) {
+        root.appendChild(targetCard(name, target));
+      }
+    }
+
+    function targetCard(name, target) {
+      const wrap = document.createElement("div");
+      wrap.className = "item stack";
+      const extra = target.extra_body && typeof target.extra_body === "object"
+        ? JSON.stringify(target.extra_body) : (target.extra_body || "");
+      wrap.innerHTML = `
+        ${field("Name", `<input data-k="name" value="${escapeAttr(name)}">`, "Local name routes use, e.g. weak or strong. Not sent upstream.")}
+        ${field("Upstream model id", `<input data-k="id" value="${escapeAttr(target.id || "")}">`, "Exact model string sent to the provider, e.g. moonshotai/kimi-k2.7-code or the vLLM --served-model-name.")}
+        ${field("LLM client", `<select data-k="llm_client">${selectHtml(target.llm_client || "", clientNames())}</select>`, "Which client above makes the HTTP call for this model.")}
+        ${field("extra_body JSON", `<input data-k="extra_body" value="${escapeAttr(extra)}">`, "Optional object merged into the upstream request when the caller did not already set those keys. Example: {\"service_tier\":\"priority\"}.")}
+        <button type="button" class="danger" data-del>Remove</button>`;
+      bindObject(wrap, () => doc.targets, name, (next, prev) => {
+        if (next !== prev) {
+          doc.targets[next] = doc.targets[prev];
+          delete doc.targets[prev];
+        }
+      }, (key, value, obj) => {
+        if (key === "extra_body") {
+          try { obj.extra_body = value ? JSON.parse(value) : {}; } catch { obj.extra_body = {}; }
+          return;
+        }
+        obj[key] = value;
+      });
+      return wrap;
+    }
+
+    function renderRoutes() {
+      const root = document.getElementById("route-list");
+      root.innerHTML = "";
+      for (const [name, route] of Object.entries(doc.routes)) {
+        root.appendChild(routeCard(name, route));
+      }
+    }
+
+    function routeCard(name, route) {
+      const wrap = document.createElement("div");
+      wrap.className = "item stack";
+      const targets = targetNames();
+      wrap.innerHTML = `
+        ${field("Name", `<input data-k="name" value="${escapeAttr(name)}">`, "Local table name in the TOML file. Callers use Public id, not this.")}
+        ${field("Public id", `<input data-k="id" value="${escapeAttr(route.id || "")}">`, "Value clients put in the request model field. Listed on GET /v1/models. Example: switchyard.")}
+        ${field("Type", `<select data-k="type">${selectHtml(route.type || "passthrough", ["noop", "passthrough", "random", "llm_classifier", "stage_router"])}</select>`, "Routing algorithm. Changing type swaps the fields below.")}
+        ${field("context_window", `<input data-k="context_window" value="${escapeAttr(route.context_window ?? "")}">`, "Optional token count advertised on GET /v1/models. Does not enforce a request limit.")}
+        ${field("tool_calling", `<select data-k="tool_calling">${selectHtml(String(route.tool_calling ?? ""), ["", "true", "false"])}</select>`, "Optional. Whether /v1/models claims this route supports tools. Blank means undeclared.")}
+        ${field("reasoning", `<select data-k="reasoning">${selectHtml(String(route.reasoning ?? ""), ["", "true", "false"])}</select>`, "Optional. Advertised to Codex as a reasoning model. Blank means non-reasoning.")}
+        <div data-extra></div>
+        <button type="button" class="danger" data-del>Remove</button>`;
+      const extra = wrap.querySelector("[data-extra]");
+      extra.innerHTML = routeExtraHtml(route, targets);
+      bindObject(wrap, () => doc.routes, name, (next, prev) => {
+        if (next !== prev) {
+          doc.routes[next] = doc.routes[prev];
+          delete doc.routes[prev];
+        }
+      }, (key, value, obj) => {
+        if (key === "type" || key === "mode") {
+          obj[key] = value;
+          if (key === "mode" && value === "custom") {
+            applyCustomClassifierSample(obj, targetNames(), false);
+          }
+          extra.innerHTML = routeExtraHtml(obj, targetNames());
+          return;
+        }
+        if (key.includes(".")) {
+          const [a, b] = key.split(".");
+          obj[a] ||= {};
+          obj[a][b] = value;
+          return;
+        }
+        obj[key] = value;
+      }, extra);
+      return wrap;
+    }
+
+    function routeExtraHtml(route, targets) {
+      const t = (value) => selectHtml(value || "", [""].concat(targets));
+      if (route.type === "noop") {
+        return typeNote("Returns a buffered assistant reply of OK and never calls a model. Use it to smoke-test the proxy.");
+      }
+      if (route.type === "passthrough") {
+        return typeNote("Every request goes to one target. Use this to expose a single backend under a local model id.")
+          + field("Target", `<select data-k="target">${t(route.target)}</select>`, "The target that serves every request on this route.");
+      }
+      if (route.type === "random") {
+        return typeNote("Weighted pick among targets. Use for A/B tests and cost experiments.")
+          + field("Targets (comma names)", `<input data-k="targets" value="${escapeAttr(listValue(route.targets))}">`, "Local target names, in order, e.g. strong, weak.")
+          + field("Weights", `<input data-k="weights" value="${escapeAttr(listValue(route.weights))}">`, "Relative weights in the same order. They do not need to sum to 1. Leave empty for equal odds.")
+          + field("Seed", `<input data-k="seed" value="${escapeAttr(route.seed ?? "")}">`, "Optional. Same seed and call order reproduces the same sequence.");
+      }
+      if (route.type === "llm_classifier") {
+        const mode = route.mode || (route.escalation ? "escalation" : "capability");
+        route.mode = mode;
+        let html = typeNote("A judge model chooses among tiers. Capability predicts difficulty first. Escalation runs the weak model, then judges the actual answer. Custom uses your schema.")
+          + field("Mode", `<select data-k="mode">${selectHtml(mode, ["capability", "escalation", "custom"])}</select>`, "capability: classify then serve. escalation: serve weak, then maybe latch to strong. custom: route from a JSON verdict.")
+          + field("Classifier target", `<select data-k="classifier_target">${t(route.classifier_target)}</select>`, "Target used only as the judge. It is not a destination callers can select.");
+        if (mode === "custom") {
+          applyCustomClassifierSample(route, targets, false);
+          html += typeNote("Sample prompt and schema are filled from your target names. Edit them, or click Fill sample to rebuild after you add targets.")
+            + field("Targets", `<input data-k="targets" value="${escapeAttr(listValue(route.targets))}">`, "Local target names the judge may choose. These are table names from the Targets panel, not upstream model ids.")
+            + field("Default target", `<select data-k="default_target">${t(route.default_target)}</select>`, "Used when the judge fails or returns an unknown name.")
+            + field("Prompt", `<textarea data-k="prompt">${escapeHtml(route.prompt || "")}</textarea>`, "Judge system prompt. Do not paste the schema here; Switchyard sends it as structured output.")
+            + field("Response schema", `<textarea data-k="response_schema">${escapeHtml(route.response_schema || "")}</textarea>`, "Inner JSON Schema. The enum lists the same target names as above.")
+            + field("Policy selector", `<input data-k="policy.selector" value="${escapeAttr((route.policy && route.policy.selector) || "/target")}">`, "JSON Pointer to the chosen target name. The sample uses /target.")
+            + field("Pin conversation", `<select data-k="session_affinity">${selectHtml(String(!!route.session_affinity), ["false", "true"])}</select>`, "false (default): judge every call. true: reuse the first decision for later turns in the same session.")
+            + field("Pin by first message", `<select data-k="message_hash_fallback">${selectHtml(String(!!route.message_hash_fallback), ["false", "true"])}</select>`, "Only used when Pin conversation is true and the client sends no session id. Open WebUI usually needs this if you pin.")
+            + `<p class="field-actions"><button type="button" class="secondary" data-fill-custom>Fill sample from current targets</button></p>`;
+        } else {
+          html += field("Strong target", `<select data-k="strong_target">${t(route.strong_target)}</select>`, "Capable / expensive tier. Also the fail-open destination if the judge is unusable.")
+            + field("Weak target", `<select data-k="weak_target">${t(route.weak_target)}</select>`, "Cheaper tier used when the judge thinks it can handle the task.");
+          if (mode === "capability") {
+            html += field("base_threshold", `<input data-k="base_threshold" value="${escapeAttr(route.base_threshold ?? 0.5)}">`, "Lowest p_solve that still routes to the weak target. Raise this to send more traffic to strong.")
+              + field("threshold_step", `<input data-k="threshold_step" value="${escapeAttr(route.threshold_step ?? 0)}">`, "Added once for uncertain/unmatched verdicts and twice for unsupported. base + 2×step must be ≤ 1.")
+              + field("Pin conversation", `<select data-k="session_affinity">${selectHtml(String(!!route.session_affinity), ["false", "true"])}</select>`, "false (default): judge every call. true: reuse the first decision for later turns in the same session.")
+              + field("Pin by first message", `<select data-k="message_hash_fallback">${selectHtml(String(!!route.message_hash_fallback), ["false", "true"])}</select>`, "Only used when Pin conversation is true and the client sends no session id.");
+          } else {
+            route.escalation ||= {};
+            html += field("confirmations", `<input data-k="escalation.confirmations" value="${escapeAttr(route.escalation.confirmations ?? 2)}">`, "Consecutive escalate verdicts required to latch the session onto strong. Values above 1 need a session id.")
+              + field("recent_turn_window", `<input data-k="escalation.recent_turn_window" value="${escapeAttr(route.escalation.recent_turn_window ?? 28)}">`, "How many trailing messages the judge sees.")
+              + field("window_message_chars", `<input data-k="escalation.window_message_chars" value="${escapeAttr(route.escalation.window_message_chars ?? 500)}">`, "Per-message character cap inside that window.");
+          }
+        }
+        return html;
+      }
+      if (route.type === "stage_router") {
+        return typeNote("Scores recent tool results (errors, spinning, writes landing) and picks capable vs efficient without a judge on most turns.")
+          + field("Capable target", `<select data-k="capable_target">${t(route.capable_target)}</select>`, "Tier for exploration, errors, and hard reasoning.")
+          + field("Efficient target", `<select data-k="efficient_target">${t(route.efficient_target)}</select>`, "Tier for settled, mechanical turns.")
+          + field("Picker", `<select data-k="picker">${selectHtml(route.picker || "efficient_first", ["efficient_first", "capable_first"])}</select>`, "Default tier when signals are weak. efficient_first is cost-first. capable_first is experimental.")
+          + field("confidence_threshold", `<input data-k="confidence_threshold" value="${escapeAttr(route.confidence_threshold ?? 0.5)}">`, "How sure the signals must be before leaving the picker default. 0.5 is the usual starting point.")
+          + field("recent_turn_window", `<input data-k="recent_turn_window" value="${escapeAttr(route.recent_turn_window ?? "")}">`, "How many trailing tool results feed the signals. Default 3 if unset.")
+          + field("capable_system_prompt", `<textarea data-k="capable_system_prompt">${escapeHtml(route.capable_system_prompt || "")}</textarea>`, "Optional system prompt added when the capable tier serves.")
+          + field("efficient_system_prompt", `<textarea data-k="efficient_system_prompt">${escapeHtml(route.efficient_system_prompt || "")}</textarea>`, "Optional system prompt added when the efficient tier serves.")
+          + field("handoff escalation_note", `<input data-k="handoff_notes.escalation_note" value="${escapeAttr((route.handoff_notes && route.handoff_notes.escalation_note) || "")}">`, "Optional note handed only to the capable model on a signal-driven escalation. Omitted from TOML when empty.")
+          + field("classifier target", `<select data-k="classifier.target">${t(route.classifier && route.classifier.target)}</select>`, "Optional judge for turns below the confidence threshold. Leave empty to stay on the picker default.")
+          + field("classifier base_threshold", `<input data-k="classifier.base_threshold" value="${escapeAttr((route.classifier && route.classifier.base_threshold) || "")}">`, "If a fallback classifier is set, lowest p_solve that still picks the efficient tier.");
+      }
+      return "";
+    }
+
+    function listValue(value) {
+      return Array.isArray(value) ? value.join(", ") : (value || "");
+    }
+
+    function applyCustomClassifierSample(route, targetNames, force) {
+      const sample = customClassifierSample(targetNames);
+      if (force || !listValue(route.targets)) route.targets = sample.targets;
+      if (force || !route.default_target) route.default_target = sample.default_target;
+      if (force || !route.prompt) route.prompt = sample.prompt;
+      if (force || !route.response_schema) route.response_schema = sample.response_schema;
+      route.policy ||= {};
+      if (force || !route.policy.selector) route.policy.selector = sample.selector;
+    }
+
+    function customClassifierSample(targetNames) {
+      const names = (targetNames || []).filter(Boolean);
+      const enumList = names.length ? names.slice() : ["weak", "strong"];
+      const cheaper = enumList.find((name) => /weak|efficient|fast|small|lite/i.test(name)) || enumList[0];
+      const stronger = [...enumList].reverse().find((name) => /strong|capable|premium|large|opus/i.test(name))
+        || enumList[enumList.length - 1];
+      let prompt;
+      if (enumList.length === 2 && cheaper !== stronger) {
+        prompt = [
+          "You route one coding-agent turn.",
+          `Pick ${cheaper} for routine edits, reads, and follow-through.`,
+          `Pick ${stronger} for hard reasoning, ambiguous design, or recovery from errors.`,
+          "Return JSON matching the response schema supplied with the request.",
+        ].join("\n");
+      } else {
+        prompt = [
+          "You route one coding-agent turn.",
+          `Choose exactly one target from: ${enumList.join(", ")}.`,
+          `Prefer ${cheaper} for routine edits, reads, and follow-through.`,
+          `Prefer ${stronger} for hard reasoning, ambiguous design, or recovery from errors.`,
+          "Return JSON matching the response schema supplied with the request.",
+        ].join("\n");
+      }
+      return {
+        targets: enumList,
+        default_target: stronger,
+        selector: "/target",
+        prompt,
+        response_schema: JSON.stringify({
+          type: "object",
+          additionalProperties: false,
+          required: ["target"],
+          properties: {
+            target: { type: "string", enum: enumList },
+          },
+        }, null, 2),
+      };
+    }
+
+    function bindObject(wrap, bucket, name, rename, assign, extraEl) {
+      wrap.addEventListener("change", (event) => {
+        const key = event.target.getAttribute("data-k");
+        if (!key) return;
+        const current = bucket()[name] ? name : Object.keys(bucket()).find((keyName) => bucket()[keyName] === bucket()[name]) || name;
+        const obj = bucket()[current] || bucket()[name];
+        if (!obj) return;
+        if (key === "name") {
+          rename(event.target.value.trim(), current);
+          name = event.target.value.trim();
+          return;
+        }
+        if (assign) assign(key, event.target.value, obj);
+        else obj[key] = event.target.value;
+      });
+      wrap.querySelector("[data-del]").addEventListener("click", () => {
+        delete bucket()[name];
+        render();
+      });
+      wrap.addEventListener("click", (event) => {
+        if (!event.target.closest("[data-fill-custom]")) return;
+        const current = bucket()[name] || Object.values(bucket())[0];
+        if (!current) return;
+        applyCustomClassifierSample(current, targetNames(), true);
+        if (extraEl) extraEl.innerHTML = routeExtraHtml(current, targetNames());
+      });
+    }
+
+    function escapeAttr(value) {
+      return String(value).replace(/&/g, "&amp;").replace(/"/g, "&quot;").replace(/</g, "&lt;");
+    }
+    function escapeHtml(value) {
+      return String(value).replace(/&/g, "&amp;").replace(/</g, "&lt;");
+    }
+
+    function showForms(on) {
+      document.getElementById("forms").classList.toggle("hidden", !on);
+      document.getElementById("toml-wrap").classList.toggle("hidden", on);
+      document.getElementById("tab-forms").classList.toggle("active", on);
+      document.getElementById("tab-toml").classList.toggle("active", !on);
+    }
+
+    function formsToToml() {
+      document.getElementById("toml").value = documentToToml(doc);
+    }
+
+    function tomlToForms() {
+      const error = document.getElementById("parse-error");
+      try {
+        doc = parseToml(document.getElementById("toml").value);
+        error.classList.add("hidden");
+        document.getElementById("tab-forms").disabled = false;
+        render();
+        return true;
+      } catch (err) {
+        error.textContent = String(err);
+        error.classList.remove("hidden");
+        document.getElementById("tab-forms").disabled = true;
+        return false;
+      }
+    }
+
+    async function currentToml() {
+      if (!document.getElementById("toml-wrap").classList.contains("hidden")) {
+        return document.getElementById("toml").value;
+      }
+      formsToToml();
+      return document.getElementById("toml").value;
+    }
+
+    (async () => {
+      session = await requireSession();
+      document.getElementById("logout").addEventListener("click", (event) => {
+        event.preventDefault();
+        logout();
+      });
+      if (session.must_change_password) {
+        document.getElementById("password-gate").classList.remove("hidden");
+        document.getElementById("users-link").classList.add("hidden");
+        document.getElementById("save-pass").addEventListener("click", async () => {
+          const status = document.getElementById("pass-status");
+          try {
+            await api("/admin/api/password", {
+              method: "POST",
+              body: {
+                current: document.getElementById("current-pass").value,
+                new: document.getElementById("new-pass").value,
+              },
+            });
+            window.location.reload();
+          } catch (error) {
+            status.textContent = error.message;
+            status.className = "status err";
+          }
+        });
+        return;
+      }
+      document.getElementById("editor").classList.remove("hidden");
+      document.getElementById("apply-bar").classList.remove("hidden");
+      const cfg = await api("/admin/api/config");
+      document.getElementById("toml").value = cfg.toml;
+      tomlToForms();
+      document.getElementById("tab-forms").addEventListener("click", () => {
+        if (tomlToForms()) showForms(true);
+      });
+      document.getElementById("tab-toml").addEventListener("click", () => {
+        formsToToml();
+        showForms(false);
+      });
+      document.getElementById("add-client").addEventListener("click", () => {
+        doc.llm_clients["client"] = { format: "openai_chat", base_url: "http://127.0.0.1:8000/v1" };
+        render();
+      });
+      document.getElementById("add-target").addEventListener("click", () => {
+        doc.targets["target"] = { id: "model", llm_client: clientNames()[0] || "" };
+        render();
+      });
+      document.getElementById("add-route").addEventListener("click", () => {
+        doc.routes["route"] = { id: "switchyard", type: "passthrough", target: targetNames()[0] || "" };
+        render();
+      });
+      document.getElementById("validate").addEventListener("click", async () => {
+        try {
+          const result = await api("/admin/api/config/validate", { method: "POST", body: { toml: await currentToml() } });
+          setApply("OK: " + result.route_ids.join(", "), true);
+        } catch (error) {
+          setApply(error.message, false);
+        }
+      });
+      document.getElementById("apply").addEventListener("click", async () => {
+        try {
+          const result = await api("/admin/api/config/apply", { method: "POST", body: { toml: await currentToml() } });
+          setApply("Applied " + result.path + ": " + result.route_ids.join(", "), true);
+        } catch (error) {
+          setApply(error.message, false);
+        }
+      });
+    })();
+  </script>
+</body>
+</html>

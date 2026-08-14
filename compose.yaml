@@ -1,0 +1,27 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Local or remote deploy of switchyard-server with the admin UI.
+# Copy deploy/config/routes.example.toml to deploy/config/routes.toml first.
+
+services:
+  switchyard:
+    image: ${SWITCHYARD_IMAGE:-switchyard-server:local}
+    build:
+      context: .
+      dockerfile: Dockerfile
+    ports:
+      - "${SWITCHYARD_PORT:-4000}:4000"
+    volumes:
+      - ./deploy/config:/config
+    environment:
+      RUST_LOG: ${RUST_LOG:-switchyard_server=info,libsy=info}
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:4000/health"]
+      interval: 15s
+      timeout: 3s
+      retries: 5
+      start_period: 10s
