@@ -215,6 +215,7 @@ async fn dashboard_embeds_live_and_live_path_redirects() -> TestResult {
     assert_eq!(page.status, StatusCode::OK);
     let body = String::from_utf8(page.bytes.to_vec())?;
     assert!(body.contains("id=\"sessions\""));
+    assert!(body.contains("id=\"judge-view\""));
     assert!(body.contains("/admin/live.js"));
     assert!(!body.contains("href=\"/admin/live\""));
     let live = send(&fixture.app, "GET", "/admin/live", None, Some(&cookie)).await?;
@@ -596,5 +597,110 @@ async fn in_flight_request_finishes_on_old_route_after_apply() -> TestResult {
     let seen = upstream.models.lock().await.clone();
     assert_eq!(seen.first().map(String::as_str), Some("model/a"));
     assert_eq!(seen.last().map(String::as_str), Some("model/b"));
+    Ok(())
+}
+
+struct ClassifierUpstream {
+    base_url: String,
+    task: JoinHandle<()>,
+}
+
+impl ClassifierUpstream {
+    async fn start() -> TestResult<Self> {
+        let app = UpstreamRouter::new().route("/v1/chat/completions", post(classifier_chat));
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?;
+        let task = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        Ok(Self {
+            base_url: format!("http://{addr}/v1"),
+            task,
+        })
+    }
+}
+
+impl Drop for ClassifierUpstream {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+async fn classifier_chat(Json(body): Json<Value>) -> impl IntoResponse {
+    let model = body["model"].as_str().unwrap_or("").to_string();
+    let content = if model == "model/classifier" {
+        r#"{"crux":"bounded task","primary_rule":"SUP-1","capability_boundary":"supported","p_solve":0.9}"#
+    } else {
+        "ok"
+    };
+    Json(json!({
+        "id": "chatcmpl-judge",
+        "object": "chat.completion",
+        "model": model,
+        "choices": [{
+            "index": 0,
+            "message": {"role": "assistant", "content": content},
+            "finish_reason": "stop"
+        }],
+        "usage": {"prompt_tokens": 10, "completion_tokens": 2, "total_tokens": 12}
+    }))
+}
+
+#[tokio::test]
+async fn dashboard_lists_judge_calls_with_the_invoking_route() -> TestResult {
+    let upstream = ClassifierUpstream::start().await?;
+    let fixture = Fixture::new(&classifier_toml(&upstream.base_url))?;
+    let cookie = operator_cookie(&fixture.app).await?;
+    let chat = send(
+        &fixture.app,
+        "POST",
+        "/v1/chat/completions",
+        Some(json!({
+            "model": "smart",
+            "messages": [{"role": "user", "content": "summarize this ticket"}]
+        })),
+        None,
+    )
+    .await?;
+    assert_eq!(
+        chat.status,
+        StatusCode::OK,
+        "{}",
+        chat.json().unwrap_or(json!({}))
+    );
+
+    let dashboard = send(
+        &fixture.app,
+        "GET",
+        "/admin/api/dashboard",
+        None,
+        Some(&cookie),
+    )
+    .await?;
+    assert_eq!(dashboard.status, StatusCode::OK);
+    let body = dashboard.json()?;
+    assert_eq!(body["stats"]["classifier"]["total_requests"], 1);
+    assert_eq!(body["stats"]["classifier"]["routes"]["smart"]["calls"], 1);
+    let judges = body["live"]["judges"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
+    assert_eq!(judges.len(), 1);
+    assert_eq!(judges[0]["route"], "smart");
+    assert_eq!(judges[0]["judge_model"], "model/classifier");
+    assert_eq!(judges[0]["success"], true);
+    assert!(
+        judges[0]["prompt"]
+            .as_str()
+            .unwrap_or("")
+            .contains("summarize this ticket")
+    );
+    assert!(
+        judges[0]["response"]
+            .as_str()
+            .unwrap_or("")
+            .contains("p_solve")
+    );
+    assert_eq!(judges[0]["selected_model"], "model/weak");
     Ok(())
 }

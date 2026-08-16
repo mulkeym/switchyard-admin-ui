@@ -108,6 +108,7 @@ impl StatsAccumulator {
         model: impl Into<ModelId>,
         usage: Option<TokenUsage>,
         latency_ms: f64,
+        route: impl Into<String>,
     ) {
         let mut inner = self.lock();
         inner.classifier_requests = inner.classifier_requests.saturating_add(1);
@@ -118,15 +119,32 @@ impl StatsAccumulator {
         }
         stats.model_call_latency.record(latency_ms);
         stats.total_latency.record(latency_ms);
+        let route_stats = inner.classifier_route_mut(route.into());
+        route_stats.calls = route_stats.calls.saturating_add(1);
+        if let Some(usage) = usage {
+            route_stats.prompt_tokens = route_stats
+                .prompt_tokens
+                .saturating_add(usage.prompt_tokens);
+            route_stats.completion_tokens = route_stats
+                .completion_tokens
+                .saturating_add(usage.completion_tokens);
+        }
     }
 
     /// Records one failed classifier or judge call.
-    pub(crate) fn record_classifier_error(&self, model: impl Into<ModelId>) {
+    pub(crate) fn record_classifier_error(
+        &self,
+        model: impl Into<ModelId>,
+        route: impl Into<String>,
+    ) {
         let mut inner = self.lock();
         inner.classifier_requests = inner.classifier_requests.saturating_add(1);
         inner.classifier_errors = inner.classifier_errors.saturating_add(1);
         let stats = inner.classifier_stats_mut(model.into());
         stats.errors = stats.errors.saturating_add(1);
+        let route_stats = inner.classifier_route_mut(route.into());
+        route_stats.calls = route_stats.calls.saturating_add(1);
+        route_stats.errors = route_stats.errors.saturating_add(1);
     }
 
     /// Returns the cache-eligible fraction for `model` and records the prefix as seen.
@@ -163,6 +181,7 @@ struct StatsAccumulatorInner {
     routing_overhead: LatencyHistogram,
     routing_fallbacks: RoutingFallbackStats,
     by_classifier: BTreeMap<ModelId, ModelStats>,
+    by_classifier_route: BTreeMap<String, ClassifierRouteStats>,
     classifier_requests: u64,
     classifier_errors: u64,
     algorithm_stats: AlgorithmStats,
@@ -178,6 +197,7 @@ impl StatsAccumulatorInner {
             routing_overhead: LatencyHistogram::default(),
             routing_fallbacks: RoutingFallbackStats::default(),
             by_classifier: BTreeMap::new(),
+            by_classifier_route: BTreeMap::new(),
             classifier_requests: 0,
             classifier_errors: 0,
             algorithm_stats: AlgorithmStats::new(registry, algorithms),
@@ -192,10 +212,20 @@ impl StatsAccumulatorInner {
         self.by_classifier.entry(model).or_default()
     }
 
+    fn classifier_route_mut(&mut self, route: String) -> &mut ClassifierRouteStats {
+        let route = if route.is_empty() {
+            "unkeyed".to_string()
+        } else {
+            route
+        };
+        self.by_classifier_route.entry(route).or_default()
+    }
+
     fn snapshot(&self) -> StatsSnapshot {
         let (models, total_tokens) = build_model_snapshots(&self.by_model, self.total_requests);
         let classifier = build_classifier_snapshot(
             &self.by_classifier,
+            &self.by_classifier_route,
             self.classifier_requests,
             self.classifier_errors,
         );
@@ -220,6 +250,7 @@ impl StatsAccumulatorInner {
         self.routing_overhead = LatencyHistogram::default();
         self.routing_fallbacks = RoutingFallbackStats::default();
         self.by_classifier.clear();
+        self.by_classifier_route.clear();
         self.classifier_requests = 0;
         self.classifier_errors = 0;
         self.algorithm_stats.reset();
@@ -352,6 +383,16 @@ pub(crate) struct ClassifierStatsSnapshot {
     pub total_errors: u64,
     pub total_tokens: TokenTotals,
     pub models: BTreeMap<ModelId, ModelStatsSnapshot>,
+    pub routes: BTreeMap<String, ClassifierRouteStats>,
+}
+
+/// Per-route judge call counts for the admin dashboard.
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize)]
+pub(crate) struct ClassifierRouteStats {
+    pub calls: u64,
+    pub errors: u64,
+    pub prompt_tokens: u64,
+    pub completion_tokens: u64,
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize)]
@@ -452,6 +493,7 @@ fn build_model_snapshots(
 
 fn build_classifier_snapshot(
     models: &BTreeMap<ModelId, ModelStats>,
+    routes: &BTreeMap<String, ClassifierRouteStats>,
     total_requests: u64,
     total_errors: u64,
 ) -> ClassifierStatsSnapshot {
@@ -461,6 +503,7 @@ fn build_classifier_snapshot(
         total_errors,
         total_tokens,
         models,
+        routes: routes.clone(),
     }
 }
 
@@ -555,7 +598,12 @@ mod tests {
         stats.record_success("model/weak", 20.0);
         stats.record_usage("model/weak", usage(20, 10), 30.0);
         stats.record_routing_overhead(10.0);
-        stats.record_classifier_success("gemini-3.5-flash", Some(usage(1_000_000, 0)), 8.0);
+        stats.record_classifier_success(
+            "gemini-3.5-flash",
+            Some(usage(1_000_000, 0)),
+            8.0,
+            "smart",
+        );
         let snapshot = stats.snapshot();
         assert_eq!(snapshot.total_tokens.prompt, 30);
         assert_eq!(snapshot.total_tokens.cached, 4);
@@ -571,6 +619,8 @@ mod tests {
         assert_eq!(snapshot.routing_overhead.p99_ms, 10.0);
         assert_eq!(snapshot.classifier.total_requests, 1);
         assert_eq!(snapshot.classifier.total_tokens.prompt, 1_000_000);
+        assert_eq!(snapshot.classifier.routes["smart"].calls, 1);
+        assert_eq!(snapshot.classifier.routes["smart"].prompt_tokens, 1_000_000);
         assert_eq!(snapshot.models["model/strong"].health, "ok");
         assert_eq!(snapshot.models["model/strong"].error_rate, 0.0);
     }
@@ -601,12 +651,27 @@ mod tests {
     }
 
     #[test]
+    fn classifier_stats_attribute_calls_to_the_invoking_route() {
+        let stats = StatsAccumulator::default();
+        stats.record_classifier_success("model/judge", Some(usage(12, 3)), 4.0, "smart");
+        stats.record_classifier_error("model/judge", "stage");
+        stats.record_classifier_success("model/judge", Some(usage(8, 1)), 2.0, "");
+        let snapshot = stats.snapshot();
+        assert_eq!(snapshot.classifier.routes["smart"].calls, 1);
+        assert_eq!(snapshot.classifier.routes["smart"].errors, 0);
+        assert_eq!(snapshot.classifier.routes["smart"].prompt_tokens, 12);
+        assert_eq!(snapshot.classifier.routes["stage"].calls, 1);
+        assert_eq!(snapshot.classifier.routes["stage"].errors, 1);
+        assert_eq!(snapshot.classifier.routes["unkeyed"].calls, 1);
+    }
+
+    #[test]
     fn reset_clears_backend_classifier_and_cache_eligibility_state() {
         let stats = StatsAccumulator::default();
         stats.record_success("model/a", 10.0);
         stats.record_usage("model/a", usage(10, 5), 15.0);
         stats.record_routing_overhead(5.0);
-        stats.record_classifier_success("model/classifier", Some(usage(4, 1)), 2.0);
+        stats.record_classifier_success("model/classifier", Some(usage(4, 1)), 2.0, "smart");
         let probe = prefix_probe(&json!({
             "messages": [{"role": "user", "content": "repeat me"}],
         }));

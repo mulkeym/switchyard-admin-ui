@@ -40,9 +40,10 @@
         <tbody></tbody>
       </table>
     </section>
-    <section class="card">
+    <section class="card judge-panel">
       <h2>Judge</h2>
       <p class="lede" id="judge"></p>
+      <div id="judge-view"></div>
     </section>
     <section class="live-block">
       <h2>Live</h2>
@@ -129,7 +130,8 @@
       }
       const judge = data.stats.classifier || {};
       document.getElementById("judge").textContent =
-        `${fmt(judge.total_requests)} judge calls, ${fmt(judge.total_errors)} errors, ${fmt((judge.total_tokens && judge.total_tokens.prompt) || 0)} prompt + ${fmt((judge.total_tokens && judge.total_tokens.completion) || 0)} completion. Not included in the headline token cards.`;
+        `${fmt(judge.total_requests)} judge calls, ${fmt(judge.total_errors)} errors, ${fmt((judge.total_tokens && judge.total_tokens.prompt) || 0)} prompt + ${fmt((judge.total_tokens && judge.total_tokens.completion) || 0)} completion. Not included in the headline token cards. Each row is the user turn the judge scored and the verdict, plus the model that turn was routed to.`;
+      renderJudge(document.getElementById("judge-view"), data.live, judge);
       renderLiveSessions(document.getElementById("sessions"), data.live);
     }
     (async () => {

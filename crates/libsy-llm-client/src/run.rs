@@ -17,7 +17,9 @@ use std::time::{Duration, Instant};
 
 use parking_lot::Mutex;
 use switchyard_libsy::{Algorithm, CallModel, LibsyError, Result, drive};
-use switchyard_protocol::{Decision, LlmClientError, ModelId, Request, Response, RoutedLlmClient};
+use switchyard_protocol::{
+    Decision, LlmClientError, ModelId, Request, Response, RoutedLlmClient, completion_text,
+};
 
 use crate::observation::{CallFailure, LlmCallObservation, RunObservation, RunObserver};
 use crate::{metrics, observability};
@@ -172,17 +174,22 @@ async fn serve(
 
     let result = observability::observe_client_call(result);
     if let Some(observer) = observer {
+        let aggregate = result
+            .as_ref()
+            .ok()
+            .and_then(|response| response.llm_response.as_agg());
         observer(RunObservation::LlmCall(LlmCallObservation {
             selected_model: target,
             is_answer_call,
             is_success: result.is_ok(),
             failure: result.as_ref().err().map(CallFailure::from_libsy_error),
             duration,
-            usage: result
-                .as_ref()
-                .ok()
-                .and_then(|response| response.llm_response.as_agg())
-                .map(|response| response.usage.clone()),
+            usage: aggregate.map(|response| response.usage.clone()),
+            response: if is_answer_call {
+                String::new()
+            } else {
+                aggregate.map(completion_text).unwrap_or_default()
+            },
         }));
     }
     if is_answer_call && result.is_ok() {

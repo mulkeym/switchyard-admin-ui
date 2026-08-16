@@ -288,6 +288,7 @@ async fn stats_exposes_the_exact_empty_schema_and_no_legacy_alias() -> TestResul
                 "total_errors": 0,
                 "total_tokens": empty_token_totals(),
                 "models": {},
+                "routes": {},
             },
             "algorithm_stats": {},
         })
@@ -907,6 +908,10 @@ base_threshold = 0.5
     assert_eq!(stats["classifier"]["total_requests"], 1);
     assert_eq!(
         stats["classifier"]["models"]["model/classifier"]["calls"],
+        1
+    );
+    assert_eq!(
+        stats["classifier"]["routes"]["switchyard/classifier"]["calls"],
         1
     );
     assert_eq!(stats["classifier"]["total_tokens"]["prompt"], 10);

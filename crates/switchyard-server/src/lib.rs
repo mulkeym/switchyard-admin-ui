@@ -520,12 +520,17 @@ fn fallback_source_model(reasoning: Option<&str>) -> Option<ModelId> {
 fn stats_observer(
     stats: StatsAccumulator,
     classifier_log: Option<(SharedRoutingLog, routing_log::RoutingLogContext)>,
+    live: live::LiveFeed,
+    route: String,
+    prompt: String,
 ) -> StatsRunObserver {
     let pending = Arc::new(Mutex::new(None));
     let recorded_fallback = Arc::new(Mutex::new(false));
     let observer_stats = stats.clone();
     let observer_pending = Arc::clone(&pending);
     let observer_recorded = Arc::clone(&recorded_fallback);
+    let last_answer = Arc::new(Mutex::new(None::<String>));
+    let pending_judges = Arc::new(Mutex::new(Vec::<u64>::new()));
     let observer = Arc::new(move |observation| match observation {
         RunObservation::LlmCall(call) => {
             let latency_ms = call.duration.as_secs_f64() * 1_000.0;
@@ -536,29 +541,50 @@ fn stats_observer(
                 }
                 if call.is_success {
                     observer_stats.record_success(&call.selected_model, latency_ms);
+                    let model = call.selected_model.to_string();
+                    *last_answer.lock() = Some(model.clone());
+                    for id in pending_judges.lock().iter() {
+                        live.set_judge_selected(*id, &model);
+                    }
                 } else if call.failure.is_some_and(CallFailure::is_recoverable) {
                     *observer_pending.lock() = Some(call.selected_model);
                 } else {
                     observer_stats.record_error(&call.selected_model);
                 }
-            } else if call.is_success {
-                if let (Some((log, context)), Some(usage)) =
-                    (classifier_log.as_ref(), call.usage.as_ref())
-                {
-                    log.append(
-                        context.clone(),
-                        &call.selected_model,
-                        Some(CLASSIFIER_TIER),
-                        usage,
-                    );
-                }
-                observer_stats.record_classifier_success(
-                    call.selected_model,
-                    call.usage.as_ref().map(usage_metrics::token_usage),
-                    latency_ms,
-                );
             } else {
-                observer_stats.record_classifier_error(call.selected_model);
+                let judge_id = live.record_judge(live::JudgeObservation {
+                    route: &route,
+                    judge_model: call.selected_model.as_str(),
+                    prompt: &prompt,
+                    response: &call.response,
+                    success: call.is_success,
+                    usage: call.usage.as_ref(),
+                    duration: call.duration,
+                });
+                pending_judges.lock().push(judge_id);
+                if let Some(model) = last_answer.lock().as_deref() {
+                    live.set_judge_selected(judge_id, model);
+                }
+                if call.is_success {
+                    if let (Some((log, context)), Some(usage)) =
+                        (classifier_log.as_ref(), call.usage.as_ref())
+                    {
+                        log.append(
+                            context.clone(),
+                            &call.selected_model,
+                            Some(CLASSIFIER_TIER),
+                            usage,
+                        );
+                    }
+                    observer_stats.record_classifier_success(
+                        call.selected_model,
+                        call.usage.as_ref().map(usage_metrics::token_usage),
+                        latency_ms,
+                        route.clone(),
+                    );
+                } else {
+                    observer_stats.record_classifier_error(call.selected_model, route.clone());
+                }
             }
         }
         RunObservation::RoutingOverhead(duration) => {
@@ -851,9 +877,18 @@ async fn handle_llm_request(
     );
     let algorithm = Arc::clone(&route.algorithm);
     let client_router = route.target_clients.clone();
+    let route_id = request
+        .llm_request
+        .model
+        .as_deref()
+        .unwrap_or("")
+        .to_string();
     let stats_run = stats_observer(
         state.stats.clone(),
         state.routing_log.clone().zip(routing_log_context.clone()),
+        state.live().clone(),
+        route_id,
+        prompt,
     );
     let (trace, response) = match switchyard_llm_client::run(
         algorithm,
@@ -1533,7 +1568,15 @@ mod tests {
         let mut headers = HeaderMap::new();
         headers.insert("proxy_x_session_id", "session-1".parse().expect("header"));
         let context = routing_log::RoutingLogContext::from_headers(&headers);
-        let stats_run = stats_observer(StatsAccumulator::default(), Some((log.clone(), context)));
+        let live = live::LiveFeed::new();
+        let stats = StatsAccumulator::default();
+        let stats_run = stats_observer(
+            stats.clone(),
+            Some((log.clone(), context)),
+            live.clone(),
+            "smart".to_string(),
+            "classify this".to_string(),
+        );
         let observer = stats_run.callback();
 
         let call = |model: &str, is_answer_call: bool| {
@@ -1548,6 +1591,11 @@ mod tests {
                     output_tokens: Some(7),
                     ..Usage::default()
                 }),
+                response: if is_answer_call {
+                    String::new()
+                } else {
+                    r#"{"p_solve":0.9}"#.to_string()
+                },
             })
         };
         observer(call("judge-model", false));
@@ -1562,6 +1610,14 @@ mod tests {
         assert_eq!(snapshot["models"]["judge-model"]["prompt_tokens"], 100);
         assert_eq!(snapshot["models"]["judge-model"]["completion_tokens"], 7);
         assert!(snapshot["models"].get("routed-model").is_none());
+        let judges = live.snapshot().judges;
+        assert_eq!(judges.len(), 1);
+        assert_eq!(judges[0].route, "smart");
+        assert_eq!(judges[0].judge_model, "judge-model");
+        assert_eq!(judges[0].prompt, "classify this");
+        assert_eq!(judges[0].response, r#"{"p_solve":0.9}"#);
+        assert_eq!(judges[0].selected_model, "routed-model");
+        assert_eq!(stats.snapshot().classifier.routes["smart"].calls, 1);
     }
 
     fn answer_call(model: &str, is_success: bool, failure: Option<CallFailure>) -> RunObservation {
@@ -1572,13 +1628,24 @@ mod tests {
             failure,
             duration: Duration::from_millis(3),
             usage: None,
+            response: String::new(),
         })
+    }
+
+    fn observer_for(stats: StatsAccumulator) -> StatsRunObserver {
+        stats_observer(
+            stats,
+            None,
+            live::LiveFeed::new(),
+            String::new(),
+            String::new(),
+        )
     }
 
     #[test]
     fn stats_observer_counts_recovered_overflow_as_fallback() {
         let stats = StatsAccumulator::default();
-        let run = stats_observer(stats.clone(), None);
+        let run = observer_for(stats.clone());
         let observer = run.callback();
         observer(answer_call(
             "model/weak",
@@ -1601,7 +1668,7 @@ mod tests {
     #[test]
     fn stats_observer_counts_terminal_overflow_as_error() {
         let stats = StatsAccumulator::default();
-        let run = stats_observer(stats.clone(), None);
+        let run = observer_for(stats.clone());
         let observer = run.callback();
         observer(answer_call(
             "model/weak",
@@ -1653,7 +1720,7 @@ mod tests {
     #[test]
     fn stats_observer_promotes_prior_overflow_when_next_call_is_a_hard_error() {
         let stats = StatsAccumulator::default();
-        let run = stats_observer(stats.clone(), None);
+        let run = observer_for(stats.clone());
         let observer = run.callback();
         observer(answer_call(
             "model/weak",

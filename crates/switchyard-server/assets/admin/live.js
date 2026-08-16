@@ -153,6 +153,132 @@ function liveCard(s) {
   </section>`;
 }
 
+function judgeVerdict(r) {
+  if (!r.success) {
+    return { key: "error", summary: "error", detail: r.response || "judge call failed" };
+  }
+  const raw = String(r.response || "").trim();
+  if (!raw) {
+    return { key: "no-verdict", summary: "no verdict", detail: "" };
+  }
+  let v;
+  try { v = JSON.parse(raw); }
+  catch {
+    return { key: "unparsed", summary: raw, detail: "" };
+  }
+  if (typeof v.escalate === "boolean") {
+    return {
+      key: v.escalate ? "escalate" : "stay",
+      summary: v.escalate ? "escalate" : "stay",
+      detail: v.reason || "",
+    };
+  }
+  if (v.p_solve != null || v.capability_boundary) {
+    const p = v.p_solve != null && !Number.isNaN(Number(v.p_solve))
+      ? Number(v.p_solve).toFixed(2)
+      : "";
+    const bits = [p, v.capability_boundary, v.primary_rule].filter(Boolean);
+    return {
+      key: v.capability_boundary || "capability",
+      summary: bits.join(" · ") || "capability",
+      detail: v.crux || "",
+    };
+  }
+  const target = (v.decision && v.decision.target) || v.target;
+  if (target) {
+    return { key: String(target), summary: String(target), detail: "" };
+  }
+  return { key: "verdict", summary: raw, detail: "" };
+}
+function judgeRow(r) {
+  const verdict = judgeVerdict(r);
+  const routed = r.selected_model || "";
+  const routedLine = routed ? `→ ${routed}` : "—";
+  const dur = `${Math.round(r.duration_ms)} ms`;
+  const user = r.prompt || "";
+  const tok = liveTokenParts(r);
+  const title = [
+    r.route,
+    r.judge_model,
+    verdict.summary,
+    verdict.detail,
+    routed,
+    r.response,
+    dur,
+  ].filter(Boolean).join(" · ");
+  return `<tr title="${liveEsc(title)}">
+    <td class="c-time">${liveEsc(liveWhen(r.finished_at))}</td>
+    <td class="c-route clip" title="${liveEsc(r.route)}"><code>${liveEsc(r.route)}</code></td>
+    <td class="c-prompt" title="${liveEsc(user)}">
+      <div class="turn turn-user" title="${liveEsc(user)}">${liveEsc(user)}</div>
+    </td>
+    <td class="c-verdict" title="${liveEsc(title)}">
+      <div class="turn turn-user" title="${liveEsc(verdict.detail || verdict.summary)}">${liveEsc(verdict.summary)}</div>
+      <div class="turn turn-model" title="${liveEsc(routedLine)}">${liveEsc(routedLine)}</div>
+    </td>
+    <td class="c-tokens" title="${liveEsc(tok.title)}">
+      <div class="turn turn-user">${liveEsc(tok.inn)}</div>
+      <div class="turn turn-model">${liveEsc(tok.out)}</div>
+    </td>
+  </tr>`;
+}
+function judgeCounts(map, valueKey) {
+  const out = {};
+  for (const [name, row] of Object.entries(map || {})) {
+    const n = Number((row && row[valueKey]) || 0);
+    if (n) out[name] = n;
+  }
+  return out;
+}
+function tally(calls, keyFn) {
+  const out = {};
+  for (const row of calls) {
+    const key = keyFn(row);
+    if (!key) continue;
+    out[key] = (out[key] || 0) + 1;
+  }
+  return out;
+}
+
+/// Renders the Judge section: what was scored, the verdict, and where it routed.
+function renderJudge(root, live, classifier) {
+  const calls = (live && live.judges) || [];
+  const routes = judgeCounts(classifier && classifier.routes, "calls");
+  const verdicts = tally(calls, (row) => judgeVerdict(row).key);
+  const routed = tally(calls, (row) => row.selected_model);
+  const scroll = root.querySelector(".table-wrap")?.scrollTop || 0;
+  const rows = calls.map(judgeRow).join("")
+    || `<tr><td colspan="5" class="desc">No judge calls yet.</td></tr>`;
+  root.innerHTML = `<div class="counters">
+      ${livePie("Route", routes)}
+      ${livePie("Verdict", verdicts)}
+      ${livePie("Routed", routed)}
+    </div>
+    <div class="table-wrap">
+      <table class="data live">
+        <colgroup>
+          <col class="c-time">
+          <col class="c-route">
+          <col class="c-prompt">
+          <col class="c-verdict">
+          <col class="c-tokens">
+        </colgroup>
+        <thead>
+          <tr>
+            <th class="c-time">Time</th>
+            <th class="c-route">Route</th>
+            <th class="c-prompt">Judged</th>
+            <th class="c-verdict">Determination</th>
+            <th class="c-tokens">Tokens</th>
+          </tr>
+        </thead>
+        <tbody>${rows}</tbody>
+      </table>
+    </div>`;
+  const wrap = root.querySelector(".table-wrap");
+  if (wrap) wrap.scrollTop = scroll;
+}
+
 /// Renders the live session snapshot into `root`, preserving table scroll.
 function renderLiveSessions(root, live) {
   const list = (live && live.sessions) || [];

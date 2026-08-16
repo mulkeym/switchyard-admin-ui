@@ -16,6 +16,7 @@ use switchyard_protocol::{LlmRequest, Role, Usage};
 use crate::usage_metrics::token_usage;
 
 const MAX_RECENT: usize = 80;
+const MAX_JUDGES: usize = 40;
 const MAX_SESSIONS: usize = 5;
 const PROMPT_CHARS: usize = 240;
 const LABEL_CHARS: usize = 80;
@@ -31,6 +32,7 @@ pub(crate) struct LiveFeed {
 struct LiveInner {
     active: HashMap<u64, LiveRequest>,
     recent: VecDeque<LiveRequest>,
+    judges: VecDeque<JudgeCall>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -70,6 +72,34 @@ pub(crate) struct LiveRequest {
     opening: Option<String>,
     #[serde(skip)]
     prompt_raw: String,
+}
+
+/// Inputs for one completed classifier or judge call.
+pub(crate) struct JudgeObservation<'a> {
+    pub route: &'a str,
+    pub judge_model: &'a str,
+    pub prompt: &'a str,
+    pub response: &'a str,
+    pub success: bool,
+    pub usage: Option<&'a Usage>,
+    pub duration: Duration,
+}
+
+/// One completed classifier or judge call for the dashboard Judge section.
+#[derive(Clone, Debug, Serialize)]
+pub(crate) struct JudgeCall {
+    pub id: u64,
+    pub finished_at: String,
+    pub route: String,
+    pub judge_model: String,
+    pub prompt: String,
+    pub response: String,
+    pub selected_model: String,
+    pub success: bool,
+    pub prompt_tokens: u64,
+    pub cached_tokens: u64,
+    pub completion_tokens: u64,
+    pub duration_ms: f64,
 }
 
 /// Inbound request shape recorded with the user-text snippet.
@@ -168,6 +198,7 @@ impl LiveFeed {
             inner: std::sync::Arc::new(Mutex::new(LiveInner {
                 active: HashMap::new(),
                 recent: VecDeque::new(),
+                judges: VecDeque::new(),
             })),
             next_id: std::sync::Arc::new(AtomicU64::new(1)),
         }
@@ -272,10 +303,48 @@ impl LiveFeed {
         }
     }
 
+    /// Records one completed classifier or judge call for the dashboard Judge table.
+    pub(crate) fn record_judge(&self, observation: JudgeObservation<'_>) -> u64 {
+        let tokens = observation.usage.map(token_usage).unwrap_or_default();
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let record = JudgeCall {
+            id,
+            finished_at: rfc3339(SystemTime::now()),
+            route: if observation.route.is_empty() {
+                "unkeyed".to_string()
+            } else {
+                observation.route.to_string()
+            },
+            judge_model: observation.judge_model.to_string(),
+            prompt: clip(&latest_user_turn(observation.prompt), PROMPT_CHARS),
+            response: clip(observation.response, PROMPT_CHARS),
+            selected_model: String::new(),
+            success: observation.success,
+            prompt_tokens: tokens.prompt_tokens,
+            cached_tokens: tokens.cached_tokens,
+            completion_tokens: tokens.completion_tokens,
+            duration_ms: observation.duration.as_secs_f64() * 1_000.0,
+        };
+        let mut inner = self.inner.lock();
+        inner.judges.push_front(record);
+        while inner.judges.len() > MAX_JUDGES {
+            inner.judges.pop_back();
+        }
+        id
+    }
+
+    /// Names the serving model the parent request used after this judge call.
+    pub(crate) fn set_judge_selected(&self, id: u64, model: &str) {
+        if let Some(record) = self.inner.lock().judges.iter_mut().find(|row| row.id == id) {
+            record.selected_model = model.to_string();
+        }
+    }
+
     pub(crate) fn clear(&self) {
         let mut inner = self.inner.lock();
         inner.active.clear();
         inner.recent.clear();
+        inner.judges.clear();
     }
 
     pub(crate) fn snapshot(&self) -> LiveSnapshot {
@@ -283,6 +352,7 @@ impl LiveFeed {
         LiveSnapshot {
             active_requests: inner.active.len(),
             sessions: group_sessions(&inner),
+            judges: inner.judges.iter().cloned().collect(),
         }
     }
 }
@@ -290,6 +360,7 @@ impl LiveFeed {
 #[derive(Clone, Debug, Serialize)]
 pub(crate) struct LiveSnapshot {
     pub sessions: Vec<LiveSession>,
+    pub judges: Vec<JudgeCall>,
     pub active_requests: usize,
 }
 
@@ -921,6 +992,7 @@ mod tests {
         feed.clear();
         let snap = feed.snapshot();
         assert!(snap.sessions.is_empty());
+        assert!(snap.judges.is_empty());
         assert_eq!(snap.active_requests, 0);
     }
 
@@ -948,6 +1020,55 @@ mod tests {
         assert_eq!(row.completion_tokens, 8);
         assert_eq!(row.response, "here is the answer");
         assert_eq!(first_session(&snap).prompt_tokens, 11);
+    }
+
+    #[test]
+    fn judge_ring_keeps_newest_calls_and_names_the_route() {
+        let feed = LiveFeed::new();
+        let usage = Usage {
+            input_tokens: Some(10),
+            output_tokens: Some(2),
+            ..Usage::default()
+        };
+        for index in 0..(MAX_JUDGES + 3) {
+            let prompt = format!("classify {index}");
+            feed.record_judge(JudgeObservation {
+                route: "smart",
+                judge_model: "model/classifier",
+                prompt: &prompt,
+                response: r#"{"p_solve":0.9}"#,
+                success: true,
+                usage: Some(&usage),
+                duration: Duration::from_millis(8),
+            });
+        }
+        feed.record_judge(JudgeObservation {
+            route: "",
+            judge_model: "model/classifier",
+            prompt: "ungrouped",
+            response: "",
+            success: false,
+            usage: None,
+            duration: Duration::from_millis(3),
+        });
+        let snap = feed.snapshot();
+        assert_eq!(snap.judges.len(), MAX_JUDGES);
+        assert_eq!(snap.judges[0].route, "unkeyed");
+        assert!(!snap.judges[0].success);
+        assert_eq!(snap.judges[1].route, "smart");
+        assert_eq!(snap.judges[1].judge_model, "model/classifier");
+        assert_eq!(snap.judges[1].prompt_tokens, 10);
+        assert_eq!(snap.judges[1].completion_tokens, 2);
+        assert!(snap.judges[1].selected_model.is_empty());
+        assert!(
+            snap.judges[1]
+                .prompt
+                .contains(&(MAX_JUDGES + 2).to_string())
+        );
+        feed.set_judge_selected(snap.judges[1].id, "model/weak");
+        assert_eq!(feed.snapshot().judges[1].selected_model, "model/weak");
+        feed.clear();
+        assert!(feed.snapshot().judges.is_empty());
     }
 
     #[test]

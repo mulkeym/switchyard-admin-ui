@@ -54,6 +54,11 @@ pub struct LlmCallObservation {
     pub duration: Duration,
     /// Normalized usage for a buffered successful response.
     pub usage: Option<Usage>,
+    /// Buffered assistant text for a judge or classifier reply.
+    ///
+    /// Answer calls leave this empty so the served completion is not copied into
+    /// a routing observation.
+    pub response: String,
 }
 
 /// One request-scoped observation emitted by the algorithm runner.
