@@ -70,6 +70,34 @@ fn drop_exact_replay(request: &mut Request) {
     request.llm_request.preservation.requests.clear();
 }
 
+/// Puts `prompt` first in the outbound system instructions.
+///
+/// A second leading system message is what llama.cpp rejects as "System
+/// message must be at the beginning" once the template has consumed the first
+/// one. Joining the existing system instruction keeps the wire shape the
+/// client sent — one system message, our text first.
+fn prepend_system_prompt(request: &mut Request, prompt: &str) {
+    let block = ContentBlock::Text {
+        text: prompt.to_string(),
+    };
+    if let Some(first) = request
+        .llm_request
+        .instructions
+        .iter_mut()
+        .find(|instruction| instruction.role == Role::System)
+    {
+        first.content.insert(0, block);
+        return;
+    }
+    request.llm_request.instructions.insert(
+        0,
+        InstructionBlock {
+            role: Role::System,
+            content: vec![block],
+        },
+    );
+}
+
 /// System prompts keyed by routing target. A target left unset is routed
 /// untouched.
 #[derive(Clone, Debug, Default)]
@@ -120,17 +148,10 @@ impl<S: Send> Processor<S> for SystemPromptProcessor {
         let Some(prompt) = self.prompts.get(decision.selected_model_id()) else {
             return Ok(());
         };
-        // Ahead of the client's own instructions, so this framing is what the
-        // model reads first.
-        request.llm_request.instructions.insert(
-            0,
-            InstructionBlock {
-                role: Role::System,
-                content: vec![ContentBlock::Text {
-                    text: prompt.to_string(),
-                }],
-            },
-        );
+        // Join the first system instruction when the client already sent one.
+        // llama.cpp chat templates (Gemma especially) reject a second system
+        // message even when both lead the array.
+        prepend_system_prompt(request, prompt);
         drop_exact_replay(request);
         Ok(())
     }
@@ -338,9 +359,17 @@ mod tests {
             )
             .await?;
 
+        assert_eq!(request.llm_request.instructions.len(), 1);
         assert_eq!(
-            instructions(&request),
-            vec![STRONG_PROMPT, "you are a coding agent"]
+            request.llm_request.instructions[0].content,
+            vec![
+                ContentBlock::Text {
+                    text: STRONG_PROMPT.to_string()
+                },
+                ContentBlock::Text {
+                    text: "you are a coding agent".to_string()
+                },
+            ]
         );
         Ok(())
     }
