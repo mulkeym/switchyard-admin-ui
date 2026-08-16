@@ -7,7 +7,9 @@ use std::time::{Duration, Instant};
 
 use futures_util::StreamExt;
 use opentelemetry::{KeyValue, global};
-use switchyard_protocol::{LlmResponse, LlmResponseChunk, Response, Usage};
+use switchyard_protocol::{
+    AggLlmResponse, ContentBlock, LlmResponse, LlmResponseChunk, Response, Usage, completion_text,
+};
 
 use crate::SharedRoutingLog;
 use crate::live::LiveFeed;
@@ -37,13 +39,21 @@ pub(crate) fn observe(
                 log.append(context, &model, None, &agg.usage);
             }
             if let Some((feed, id)) = live.as_ref() {
-                feed.finish(*id, 200, Some(&agg.usage), started);
+                feed.record_tools(*id, invoked_tool_names(&agg));
+                feed.finish(
+                    *id,
+                    200,
+                    Some(&agg.usage),
+                    started,
+                    Some(completion_text(&agg).as_str()),
+                );
             }
             LlmResponse::Agg(agg)
         }
         LlmResponse::Stream(mut stream) => {
             let wrapped = async_stream::stream! {
                 let mut latest_usage = None;
+                let mut reply = String::new();
                 while let Some(item) = stream.next().await {
                     let failed = match &item {
                         Err(_) => true,
@@ -60,12 +70,22 @@ pub(crate) fn observe(
                             if let LlmResponseChunk::Usage(usage) = chunk {
                                 latest_usage = Some(usage.clone());
                             }
+                            if let LlmResponseChunk::TextDelta { text, .. } = chunk {
+                                append_reply(&mut reply, text);
+                            }
+                            if let LlmResponseChunk::ToolCallDelta {
+                                name: Some(name), ..
+                            } = chunk
+                                && let Some((feed, id)) = live.as_ref()
+                            {
+                                feed.record_tools(*id, [name.as_str()]);
+                            }
                         }
                     }
                     if failed {
                         record_stream_error(&stats, &model);
                         if let Some((feed, id)) = live.clone() {
-                            feed.finish(id, 502, None, started);
+                            feed.finish(id, 502, None, started, Some(reply.as_str()));
                         }
                     }
                     yield item;
@@ -79,7 +99,7 @@ pub(crate) fn observe(
                     log.append(context, &model, None, &usage);
                 }
                 if let Some((feed, id)) = live.clone() {
-                    feed.finish(id, 200, Some(&usage), started);
+                    feed.finish(id, 200, Some(&usage), started, Some(reply.as_str()));
                 }
             };
             LlmResponse::Stream(Box::pin(wrapped))
@@ -90,6 +110,34 @@ pub(crate) fn observe(
         llm_response,
         metadata,
     }
+}
+
+const REPLY_CAP: usize = 512;
+
+fn append_reply(reply: &mut String, text: &str) {
+    if text.is_empty() {
+        return;
+    }
+    let room = REPLY_CAP.saturating_sub(reply.chars().count());
+    if room == 0 {
+        return;
+    }
+    if text.chars().count() <= room {
+        reply.push_str(text);
+        return;
+    }
+    reply.extend(text.chars().take(room));
+}
+
+fn invoked_tool_names(agg: &AggLlmResponse) -> Vec<String> {
+    agg.outputs
+        .iter()
+        .flat_map(|output| output.content.iter())
+        .filter_map(|block| match block {
+            ContentBlock::ToolCall(call) if !call.name.is_empty() => Some(call.name.clone()),
+            _ => None,
+        })
+        .collect()
 }
 
 // Records a terminal stream failure after the routed call was already counted.

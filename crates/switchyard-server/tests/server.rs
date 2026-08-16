@@ -267,6 +267,7 @@ async fn stats_exposes_the_exact_empty_schema_and_no_legacy_alias() -> TestResul
         json!({
             "total_requests": 0,
             "total_errors": 0,
+            "total_fallbacks": 0,
             "total_tokens": empty_token_totals(),
             "models": {},
             "routing_overhead": {
@@ -1684,9 +1685,16 @@ async fn unavailable_target_fails_over_across_endpoints_and_stops_when_exhausted
     }
 
     let stats = send(&app, "GET", "/v1/stats", None).await?.json()?;
-    // Fallback cause is now carried in decision reasoning rather than structured stats/logs.
+    // Legacy routing_fallbacks stays unused; recovered hops are per-model fallbacks.
     assert_eq!(stats["routing_fallbacks"]["unavailable"], 0);
     assert_eq!(stats["routing_fallbacks"]["context_window"], 0);
+    assert_eq!(stats["total_fallbacks"], 3);
+    assert_eq!(stats["total_errors"], 0);
+    assert_eq!(stats["models"]["model/weak"]["fallbacks"], 3);
+    assert_eq!(stats["models"]["model/weak"]["errors"], 0);
+    assert_eq!(stats["models"]["model/weak"]["health"], "ok");
+    assert_eq!(stats["models"]["model/strong"]["calls"], 3);
+    assert_eq!(stats["models"]["model/strong"]["errors"], 0);
 
     let records = std::fs::read_to_string(&log_path)?;
     let records = records
@@ -1721,6 +1729,102 @@ async fn unavailable_target_fails_over_across_endpoints_and_stops_when_exhausted
             .collect::<Vec<_>>(),
         ["model/weak", "model/strong"]
     );
+    let stats = send(&app, "GET", "/v1/stats", None).await?.json()?;
+    assert_eq!(stats["total_fallbacks"], 4);
+    assert_eq!(stats["total_errors"], 1);
+    assert_eq!(stats["models"]["model/weak"]["fallbacks"], 4);
+    assert_eq!(stats["models"]["model/weak"]["health"], "ok");
+    assert_eq!(stats["models"]["model/strong"]["errors"], 1);
+    Ok(())
+}
+
+#[tokio::test]
+async fn overflow_fallback_is_not_an_error_on_the_overflowed_model() -> TestResult {
+    let upstream = MockUpstream::start().await?;
+    let state = fallback_state(&upstream.base_url)?;
+    let app = build_switchyard_router(state);
+    let response = send(
+        &app,
+        "POST",
+        "/v1/chat/completions",
+        Some(json!({
+            "model": ROUTE_MODEL,
+            "messages": [{"role": "user", "content": "overflow"}]
+        })),
+    )
+    .await?;
+    assert_eq!(response.status, StatusCode::OK);
+    assert_eq!(
+        response
+            .headers
+            .get("x-model-router-selected-model")
+            .and_then(|value| value.to_str().ok()),
+        Some("model/strong")
+    );
+
+    let stats = send(&app, "GET", "/v1/stats", None).await?.json()?;
+    assert_eq!(stats["total_requests"], 1);
+    assert_eq!(stats["total_errors"], 0);
+    assert_eq!(stats["total_fallbacks"], 1);
+    assert_eq!(stats["models"]["model/weak"]["fallbacks"], 1);
+    assert_eq!(stats["models"]["model/weak"]["errors"], 0);
+    assert_eq!(stats["models"]["model/weak"]["health"], "ok");
+    assert_eq!(stats["models"]["model/strong"]["calls"], 1);
+    assert_eq!(stats["models"]["model/strong"]["health"], "ok");
+    Ok(())
+}
+
+#[tokio::test]
+async fn session_remembered_overflow_counts_as_a_fallback_on_later_turns() -> TestResult {
+    let upstream = MockUpstream::start().await?;
+    let state = fallback_state(&upstream.base_url)?;
+    let app = build_switchyard_router(state);
+    let headers = [("x-switchyard-session-id", "sauron-session")];
+    let overflow = send_with_headers(
+        &app,
+        "POST",
+        "/v1/chat/completions",
+        Some(json!({
+            "model": ROUTE_MODEL,
+            "messages": [{"role": "user", "content": "overflow"}]
+        })),
+        &headers,
+    )
+    .await?;
+    assert_eq!(overflow.status, StatusCode::OK);
+    let later = send_with_headers(
+        &app,
+        "POST",
+        "/v1/chat/completions",
+        Some(json!({
+            "model": ROUTE_MODEL,
+            "messages": [{"role": "user", "content": "fits"}]
+        })),
+        &headers,
+    )
+    .await?;
+    assert_eq!(later.status, StatusCode::OK);
+    assert_eq!(
+        later
+            .headers
+            .get("x-model-router-selected-model")
+            .and_then(|value| value.to_str().ok()),
+        Some("model/strong")
+    );
+    assert!(
+        later
+            .headers
+            .get("x-model-router-rationale")
+            .and_then(|value| value.to_str().ok())
+            .is_some_and(|rationale| rationale.contains("fell back"))
+    );
+
+    let stats = send(&app, "GET", "/v1/stats", None).await?.json()?;
+    assert_eq!(stats["total_fallbacks"], 2);
+    assert_eq!(stats["total_errors"], 0);
+    assert_eq!(stats["models"]["model/weak"]["fallbacks"], 2);
+    assert_eq!(stats["models"]["model/weak"]["calls"], 0);
+    assert_eq!(stats["models"]["model/strong"]["calls"], 2);
     Ok(())
 }
 

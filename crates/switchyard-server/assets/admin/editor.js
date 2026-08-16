@@ -119,6 +119,8 @@ function routeFields(route) {
         targets: splitList(route.targets),
         weights: route.weights ? splitList(route.weights).map(Number) : null,
         seed: numOrNull(route.seed),
+        session_affinity: boolOrNull(route.session_affinity),
+        message_hash_fallback: boolOrNull(route.message_hash_fallback),
       };
     case "llm_classifier":
       return classifierFields(route);

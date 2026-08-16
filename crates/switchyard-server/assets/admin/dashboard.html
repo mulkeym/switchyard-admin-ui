@@ -7,12 +7,11 @@
   <link rel="stylesheet" href="/admin/app.css">
 </head>
 <body>
-  <div class="wrap">
+  <div class="wrap wide">
     <header class="top">
       <h1>Switchyard admin</h1>
       <nav>
         <a href="/admin/dashboard" class="active">Dashboard</a>
-        <a href="/admin/live">Live</a>
         <a href="/admin">Deployment</a>
         <a href="/admin/users">Users</a>
         <a href="#" id="logout">Sign out</a>
@@ -27,8 +26,10 @@
         <thead>
           <tr>
             <th>Model</th>
+            <th>Status</th>
             <th>Calls</th>
             <th>Errors</th>
+            <th>Fallbacks</th>
             <th>Prompt</th>
             <th>Out</th>
             <th>Total</th>
@@ -43,15 +44,38 @@
       <h2>Judge</h2>
       <p class="lede" id="judge"></p>
     </section>
+    <section class="live-block">
+      <h2>Live</h2>
+      <p class="lede">Last five conversations, newest activity first. Each card lists every prompt in the session; the table stays a ten-row viewport, newest at the top. Prompt and token cells are two lines: user / input, then model / output.</p>
+      <div id="sessions"></div>
+    </section>
   </div>
   <script src="/admin/app.js"></script>
+  <script src="/admin/live.js"></script>
   <script>
     function fmt(n, d = 0) {
       if (n == null || Number.isNaN(n)) return "—";
       return Number(n).toLocaleString(undefined, { maximumFractionDigits: d });
     }
-    function kpi(label, value, note) {
-      return `<article class="kpi"><h3>${label}</h3><p class="kpi-value">${value}</p>${note ? `<p class="desc">${note}</p>` : ""}</article>`;
+    function kpi(label, value, note, tone) {
+      const cls = tone ? ` kpi-${tone}` : "";
+      return `<article class="kpi${cls}"><h3>${label}</h3><p class="kpi-value">${value}</p>${note ? `<p class="desc">${note}</p>` : ""}</article>`;
+    }
+    function modelHealth(row) {
+      if (row.health) return row.health;
+      const calls = row.calls || 0;
+      const errors = row.errors || 0;
+      const fallbacks = row.fallbacks || 0;
+      if (!calls && !errors && !fallbacks) return "idle";
+      if (!errors) return "ok";
+      const rate = errors / (calls + errors);
+      return rate >= 0.25 ? "error" : "degraded";
+    }
+    function healthLabel(status) {
+      if (status === "ok") return "healthy";
+      if (status === "degraded") return "degraded";
+      if (status === "error") return "unhealthy";
+      return "idle";
     }
     async function refresh() {
       const data = await api("/admin/api/dashboard");
@@ -67,7 +91,7 @@
       const avgPrompt = reqs ? (tot.prompt || 0) / reqs : 0;
       const avgOut = reqs ? (tot.completion || 0) / reqs : 0;
       const cards = [
-        kpi("Health", h, `${fmt(data.health.error_rate * 100, 1)}% error · ${data.health.active_requests} in flight`),
+        kpi("Health", healthLabel(h), `${fmt(data.health.error_rate * 100, 1)}% error${(data.stats.total_fallbacks || 0) ? ` · ${fmt(data.stats.total_fallbacks)} fallbacks` : ""} · ${data.health.active_requests} in flight`, h),
         kpi("Requests", fmt(reqs), `${fmt(data.forecast.requests_per_hour, 1)} / hour`),
         kpi("Prompt / request", fmt(avgPrompt, 0), `${fmt(tot.prompt)} total across ${fmt(reqs)} calls · ${fmt(tot.cached || 0)} cached`),
         kpi("Completion / request", fmt(avgOut, 0), `${fmt(tot.completion)} total generated`),
@@ -85,10 +109,14 @@
       body.innerHTML = "";
       const models = data.stats.models || {};
       for (const [name, row] of Object.entries(models)) {
-        body.innerHTML += `<tr>
+        const status = modelHealth(row);
+        const errPct = ((row.error_rate != null ? row.error_rate : 0) * 100);
+        body.innerHTML += `<tr class="health-${status}">
           <td><code>${name}</code></td>
+          <td><span class="badge ${status === "ok" ? "on" : status}" title="${fmt(errPct, 1)}% error">${healthLabel(status)}</span></td>
           <td>${fmt(row.calls)}</td>
           <td>${fmt(row.errors)}</td>
+          <td>${fmt(row.fallbacks)}</td>
           <td>${fmt(row.prompt_tokens)}</td>
           <td>${fmt(row.completion_tokens)}</td>
           <td>${fmt(row.total_tokens)}</td>
@@ -97,14 +125,19 @@
         </tr>`;
       }
       if (!Object.keys(models).length) {
-        body.innerHTML = `<tr><td colspan="8" class="desc">No routed calls yet.</td></tr>`;
+        body.innerHTML = `<tr><td colspan="10" class="desc">No routed calls yet.</td></tr>`;
       }
       const judge = data.stats.classifier || {};
       document.getElementById("judge").textContent =
         `${fmt(judge.total_requests)} judge calls, ${fmt(judge.total_errors)} errors, ${fmt((judge.total_tokens && judge.total_tokens.prompt) || 0)} prompt + ${fmt((judge.total_tokens && judge.total_tokens.completion) || 0)} completion. Not included in the headline token cards.`;
+      renderLiveSessions(document.getElementById("sessions"), data.live);
     }
     (async () => {
-      await requireSession();
+      const session = await requireSession();
+      if (session.must_change_password) {
+        window.location.href = "/admin";
+        return;
+      }
       document.getElementById("logout").addEventListener("click", (e) => { e.preventDefault(); logout(); });
       document.getElementById("clear-logs").addEventListener("click", async () => {
         await api("/admin/api/live/reset", { method: "POST" });

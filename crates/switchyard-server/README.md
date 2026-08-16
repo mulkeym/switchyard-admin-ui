@@ -63,6 +63,9 @@ Pass `--admin` to serve a username/password config UI at `/admin`. The first
 boot creates `admin-users.json` next to the deployment file with `admin` /
 `password123`; that session must set a new password before it can read or apply
 config. API keys still come from environment variables named in the TOML.
+The dashboard is the post-login landing page. It groups the last five
+conversations (header session id, or the opening user text when the client
+sends no id) under the Judge section. `/admin/live` redirects there.
 
 ```bash
 switchyard-server --config routes.toml --admin
@@ -93,6 +96,8 @@ responses.
 
 Random-route `weights` are relative, follow target order, and do not need to sum to one. Omit them
 for equal weighting. The optional `seed` reproduces the selection sequence for the same call order.
+Set `session_affinity = true` to reuse the first pick for later turns in the same session, and
+`message_hash_fallback = true` to key that pin on the first user message when no session id is sent.
 
 ## Session routing log
 

@@ -68,6 +68,14 @@ impl StatsAccumulator {
         stats.errors = stats.errors.saturating_add(1);
     }
 
+    /// Records a recovered context-window or unavailable hop away from `model`.
+    pub(crate) fn record_fallback(&self, model: impl Into<ModelId>) {
+        let mut inner = self.lock();
+        inner.total_fallbacks = inner.total_fallbacks.saturating_add(1);
+        let stats = inner.model_stats_mut(model.into());
+        stats.fallbacks = stats.fallbacks.saturating_add(1);
+    }
+
     /// Records a stream failure after its routed call was already counted.
     pub(crate) fn record_stream_error(&self, model: impl Into<ModelId>) {
         let mut inner = self.lock();
@@ -151,6 +159,7 @@ struct StatsAccumulatorInner {
     by_model: BTreeMap<ModelId, ModelStats>,
     total_requests: u64,
     total_errors: u64,
+    total_fallbacks: u64,
     routing_overhead: LatencyHistogram,
     routing_fallbacks: RoutingFallbackStats,
     by_classifier: BTreeMap<ModelId, ModelStats>,
@@ -165,6 +174,7 @@ impl StatsAccumulatorInner {
             by_model: BTreeMap::new(),
             total_requests: 0,
             total_errors: 0,
+            total_fallbacks: 0,
             routing_overhead: LatencyHistogram::default(),
             routing_fallbacks: RoutingFallbackStats::default(),
             by_classifier: BTreeMap::new(),
@@ -192,6 +202,7 @@ impl StatsAccumulatorInner {
         StatsSnapshot {
             total_requests: self.total_requests,
             total_errors: self.total_errors,
+            total_fallbacks: self.total_fallbacks,
             total_tokens,
             models,
             routing_overhead: self.routing_overhead.snapshot(),
@@ -205,6 +216,7 @@ impl StatsAccumulatorInner {
         self.by_model.clear();
         self.total_requests = 0;
         self.total_errors = 0;
+        self.total_fallbacks = 0;
         self.routing_overhead = LatencyHistogram::default();
         self.routing_fallbacks = RoutingFallbackStats::default();
         self.by_classifier.clear();
@@ -218,6 +230,7 @@ impl StatsAccumulatorInner {
 struct ModelStats {
     calls: u64,
     errors: u64,
+    fallbacks: u64,
     prompt_tokens: u64,
     max_observed_context_tokens: u64,
     completion_tokens: u64,
@@ -315,6 +328,7 @@ impl LatencyHistogram {
 pub(crate) struct StatsSnapshot {
     pub total_requests: u64,
     pub total_errors: u64,
+    pub total_fallbacks: u64,
     pub total_tokens: TokenTotals,
     pub models: BTreeMap<ModelId, ModelStatsSnapshot>,
     pub routing_overhead: LatencyHistogramSnapshot,
@@ -354,6 +368,9 @@ pub(crate) struct TokenTotals {
 pub(crate) struct ModelStatsSnapshot {
     pub calls: u64,
     pub errors: u64,
+    pub fallbacks: u64,
+    pub error_rate: f64,
+    pub health: &'static str,
     pub request_pct: f64,
     pub prompt_tokens: u64,
     pub max_observed_context_tokens: u64,
@@ -405,6 +422,9 @@ fn build_model_snapshots(
             let snapshot = ModelStatsSnapshot {
                 calls: stats.calls,
                 errors: stats.errors,
+                fallbacks: stats.fallbacks,
+                error_rate: model_error_rate(stats.calls, stats.errors),
+                health: model_health(stats.calls, stats.errors, stats.fallbacks),
                 request_pct: percentage(stats.calls, total_requests),
                 prompt_tokens: stats.prompt_tokens,
                 max_observed_context_tokens: stats.max_observed_context_tokens,
@@ -441,6 +461,32 @@ fn build_classifier_snapshot(
         total_errors,
         total_tokens,
         models,
+    }
+}
+
+fn model_error_rate(calls: u64, errors: u64) -> f64 {
+    let attempts = calls.saturating_add(errors);
+    if attempts == 0 {
+        0.0
+    } else {
+        round4(errors as f64 / attempts as f64)
+    }
+}
+
+/// Process-observed health for one upstream model.
+///
+/// `idle` means no routed calls yet. Recovered fallbacks do not affect health.
+/// Thresholds match the dashboard rollup: any unrecovered error is `degraded`,
+/// and a 25%+ error share is `error`.
+fn model_health(calls: u64, errors: u64, fallbacks: u64) -> &'static str {
+    if calls == 0 && errors == 0 && fallbacks == 0 {
+        "idle"
+    } else if errors == 0 {
+        "ok"
+    } else if model_error_rate(calls, errors) >= 0.25 {
+        "error"
+    } else {
+        "degraded"
     }
 }
 
@@ -525,6 +571,33 @@ mod tests {
         assert_eq!(snapshot.routing_overhead.p99_ms, 10.0);
         assert_eq!(snapshot.classifier.total_requests, 1);
         assert_eq!(snapshot.classifier.total_tokens.prompt, 1_000_000);
+        assert_eq!(snapshot.models["model/strong"].health, "ok");
+        assert_eq!(snapshot.models["model/strong"].error_rate, 0.0);
+    }
+
+    #[test]
+    fn model_health_uses_error_share() {
+        assert_eq!(model_health(0, 0, 0), "idle");
+        assert_eq!(model_health(4, 0, 0), "ok");
+        assert_eq!(model_health(0, 0, 3), "ok");
+        assert_eq!(model_health(9, 1, 0), "degraded");
+        assert_eq!(model_health(3, 1, 0), "error");
+        assert_eq!(model_health(0, 2, 0), "error");
+    }
+
+    #[test]
+    fn recovered_fallback_does_not_count_as_an_error() {
+        let stats = StatsAccumulator::default();
+        stats.record_fallback("model/weak");
+        stats.record_success("model/strong", 10.0);
+        let snapshot = stats.snapshot();
+        assert_eq!(snapshot.total_requests, 1);
+        assert_eq!(snapshot.total_errors, 0);
+        assert_eq!(snapshot.total_fallbacks, 1);
+        assert_eq!(snapshot.models["model/weak"].fallbacks, 1);
+        assert_eq!(snapshot.models["model/weak"].errors, 0);
+        assert_eq!(snapshot.models["model/weak"].health, "ok");
+        assert_eq!(snapshot.models["model/strong"].health, "ok");
     }
 
     #[test]

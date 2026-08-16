@@ -19,7 +19,7 @@ use parking_lot::Mutex;
 use switchyard_libsy::{Algorithm, CallModel, LibsyError, Result, drive};
 use switchyard_protocol::{Decision, LlmClientError, ModelId, Request, Response, RoutedLlmClient};
 
-use crate::observation::{LlmCallObservation, RunObservation, RunObserver};
+use crate::observation::{CallFailure, LlmCallObservation, RunObservation, RunObserver};
 use crate::{metrics, observability};
 
 /// Run one request to completion, serving every offloaded model call with `client`.
@@ -176,6 +176,7 @@ async fn serve(
             selected_model: target,
             is_answer_call,
             is_success: result.is_ok(),
+            failure: result.as_ref().err().map(CallFailure::from_libsy_error),
             duration,
             usage: result
                 .as_ref()

@@ -28,9 +28,7 @@ use tracing::Instrument;
 /// [`switchyard_protocol::LlmResponseStreamEvent`] is its host/algorithm envelope; and
 /// [`switchyard_protocol::LlmResponse`] carries either a live
 /// [`switchyard_protocol::LlmResponseStream`] or the terminal aggregate.
-use switchyard_protocol::{
-    Decision, LlmClientError, ModelId, Request, Response, RoutingFallbackReason,
-};
+use switchyard_protocol::{Decision, ModelId, Request, Response, RoutingFallbackReason};
 
 use crate::{DriverError, LibsyError, Result, observability};
 
@@ -449,22 +447,10 @@ pub(crate) fn exclude_evicted(
 
 /// Returns the failed target and routing fallback policy for a terminal client error.
 fn classify_fallback(error: &LibsyError) -> Option<(&ModelId, RoutingFallbackReason)> {
-    let LibsyError::ClientCall { target, source } = error else {
+    let LibsyError::ClientCall { target, .. } = error else {
         return None;
     };
-    let reason = match source {
-        LlmClientError::ContextWindowExceeded { .. } => RoutingFallbackReason::ContextWindow,
-        LlmClientError::Transport { .. } | LlmClientError::Timeout { .. } => {
-            RoutingFallbackReason::Unavailable
-        }
-        LlmClientError::UpstreamHttp { status, .. }
-            if matches!(*status, 403 | 408 | 429) || (500..=599).contains(status) =>
-        {
-            RoutingFallbackReason::Unavailable
-        }
-        _ => return None,
-    };
-    Some((target, reason))
+    Some((target, error.routing_fallback_reason()?))
 }
 
 /// Calls `target`, falling back to the next eligible target after a route-level failure,
@@ -592,7 +578,7 @@ mod tests {
     use crate::core::testing::{Serve, ServeResult, echo, reply, test_drive};
     use futures::StreamExt;
     use switchyard_protocol::{
-        LlmResponse, LlmResponseChunk, completion_text, text_request, text_response,
+        LlmClientError, LlmResponse, LlmResponseChunk, completion_text, text_request, text_response,
     };
 
     #[derive(Debug, thiserror::Error)]

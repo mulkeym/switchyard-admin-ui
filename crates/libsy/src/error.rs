@@ -5,7 +5,7 @@
 
 use std::error::Error as StdError;
 
-use switchyard_protocol::{LlmClientError, ModelId};
+use switchyard_protocol::{LlmClientError, ModelId, RoutingFallbackReason};
 use thiserror::Error;
 
 /// Result type returned by libsy APIs.
@@ -71,6 +71,28 @@ impl LibsyError {
         Self::ClientCall {
             target: target.into(),
             source,
+        }
+    }
+
+    /// Why a route may replace this failure's target, when the error is a
+    /// context overflow or an unavailable upstream.
+    pub fn routing_fallback_reason(&self) -> Option<RoutingFallbackReason> {
+        let Self::ClientCall { source, .. } = self else {
+            return None;
+        };
+        match source {
+            LlmClientError::ContextWindowExceeded { .. } => {
+                Some(RoutingFallbackReason::ContextWindow)
+            }
+            LlmClientError::Transport { .. } | LlmClientError::Timeout { .. } => {
+                Some(RoutingFallbackReason::Unavailable)
+            }
+            LlmClientError::UpstreamHttp { status, .. }
+                if matches!(*status, 403 | 408 | 429) || (500..=599).contains(status) =>
+            {
+                Some(RoutingFallbackReason::Unavailable)
+            }
+            _ => None,
         }
     }
 
@@ -140,6 +162,43 @@ mod tests {
         assert_eq!(
             StdError::source(&error).map(ToString::to_string),
             Some("bad configuration".to_string())
+        );
+    }
+
+    #[test]
+    fn routing_fallback_reason_matches_context_and_unavailable_only() {
+        assert_eq!(
+            LibsyError::client_call(
+                "target",
+                LlmClientError::ContextWindowExceeded {
+                    model: ModelId::from("target"),
+                    message: "too long".to_string(),
+                },
+            )
+            .routing_fallback_reason(),
+            Some(RoutingFallbackReason::ContextWindow)
+        );
+        assert_eq!(
+            LibsyError::client_call(
+                "target",
+                LlmClientError::UpstreamHttp {
+                    status: 503,
+                    body: "busy".to_string(),
+                },
+            )
+            .routing_fallback_reason(),
+            Some(RoutingFallbackReason::Unavailable)
+        );
+        assert_eq!(
+            LibsyError::client_call(
+                "target",
+                LlmClientError::UpstreamHttp {
+                    status: 400,
+                    body: "bad request".to_string(),
+                },
+            )
+            .routing_fallback_reason(),
+            None
         );
     }
 }

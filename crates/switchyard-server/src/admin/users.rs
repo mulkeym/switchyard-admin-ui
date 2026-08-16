@@ -17,7 +17,6 @@ use crate::{ServerError, ServerResult};
 pub(crate) const BOOTSTRAP_USERNAME: &str = "admin";
 pub(crate) const BOOTSTRAP_PASSWORD: &str = "password123";
 const USERS_VERSION: u32 = 1;
-const MIN_NEW_PASSWORD_LEN: usize = 12;
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub(crate) struct UserRecord {
@@ -190,10 +189,13 @@ pub(crate) fn validate_username(username: &str) -> ServerResult<()> {
 }
 
 pub(crate) fn validate_new_password(password: &str) -> ServerResult<()> {
-    if password.len() < MIN_NEW_PASSWORD_LEN || password == BOOTSTRAP_PASSWORD {
-        return Err(ServerError::new(format!(
-            "password must be at least {MIN_NEW_PASSWORD_LEN} characters and not the bootstrap password"
-        )));
+    if password.is_empty() {
+        return Err(ServerError::new("password must not be empty"));
+    }
+    if password == BOOTSTRAP_PASSWORD {
+        return Err(ServerError::new(
+            "password must not be the bootstrap password",
+        ));
     }
     Ok(())
 }
@@ -239,4 +241,20 @@ fn write_private_file(path: &Path, body: &[u8]) -> ServerResult<()> {
                 path.display()
             ))
         })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn new_password_may_be_shorter_than_twelve_characters() {
+        assert!(validate_new_password("short").is_ok());
+    }
+
+    #[test]
+    fn new_password_rejects_empty_and_bootstrap() {
+        assert!(validate_new_password("").is_err());
+        assert!(validate_new_password(BOOTSTRAP_PASSWORD).is_err());
+    }
 }

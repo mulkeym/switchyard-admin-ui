@@ -6,7 +6,38 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use switchyard_protocol::{ModelId, Usage};
+use switchyard_libsy::LibsyError;
+use switchyard_protocol::{ModelId, RoutingFallbackReason, Usage};
+
+/// Why an observed model call failed.
+///
+/// Recoverable kinds match [`LibsyError::routing_fallback_reason`]: the router
+/// may try another target. `Other` is a hard failure.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum CallFailure {
+    /// The upstream rejected the prompt as too large for this model.
+    ContextWindow,
+    /// The upstream was unreachable, timed out, or returned 403/408/429/5xx.
+    Unavailable,
+    /// Any other client or algorithm failure.
+    Other,
+}
+
+impl CallFailure {
+    /// Classifies a completed call's error the same way route fallback does.
+    pub fn from_libsy_error(error: &LibsyError) -> Self {
+        match error.routing_fallback_reason() {
+            Some(RoutingFallbackReason::ContextWindow) => Self::ContextWindow,
+            Some(RoutingFallbackReason::Unavailable) => Self::Unavailable,
+            None => Self::Other,
+        }
+    }
+
+    /// Whether the router may replace this target and continue the request.
+    pub const fn is_recoverable(self) -> bool {
+        matches!(self, Self::ContextWindow | Self::Unavailable)
+    }
+}
 
 /// One completed model call observed at the algorithm offload boundary.
 #[derive(Clone, Debug)]
@@ -17,6 +48,8 @@ pub struct LlmCallObservation {
     pub is_answer_call: bool,
     /// Whether the call completed successfully.
     pub is_success: bool,
+    /// Failure kind when `is_success` is false. `None` on success.
+    pub failure: Option<CallFailure>,
     /// Time spent waiting for the model call to resolve.
     pub duration: Duration,
     /// Normalized usage for a buffered successful response.

@@ -203,6 +203,28 @@ async fn login_page_is_public_when_admin_is_enabled() -> TestResult {
     assert!(page.json().is_err());
     let body = String::from_utf8(page.bytes.to_vec())?;
     assert!(body.contains("Sign in"));
+    assert!(body.contains("/admin/dashboard"));
+    Ok(())
+}
+
+#[tokio::test]
+async fn dashboard_embeds_live_and_live_path_redirects() -> TestResult {
+    let fixture = Fixture::new(&noop_toml())?;
+    let cookie = operator_cookie(&fixture.app).await?;
+    let page = send(&fixture.app, "GET", "/admin/dashboard", None, Some(&cookie)).await?;
+    assert_eq!(page.status, StatusCode::OK);
+    let body = String::from_utf8(page.bytes.to_vec())?;
+    assert!(body.contains("id=\"sessions\""));
+    assert!(body.contains("/admin/live.js"));
+    assert!(!body.contains("href=\"/admin/live\""));
+    let live = send(&fixture.app, "GET", "/admin/live", None, Some(&cookie)).await?;
+    assert_eq!(live.status, StatusCode::SEE_OTHER);
+    assert_eq!(
+        live.headers
+            .get("location")
+            .and_then(|value| value.to_str().ok()),
+        Some("/admin/dashboard")
+    );
     Ok(())
 }
 

@@ -38,10 +38,10 @@ use libsy::{Algorithm, LibsyError};
 use parking_lot::{Mutex, RwLock};
 use serde::Deserialize;
 use serde_json::{Value, json};
-use switchyard_llm_client::{ClientRouter, RunObservation, RunObserver, TranslatingLlmClient};
-use switchyard_protocol::{
-    Decision, LlmClientError, Metadata, ModelId, Request, Usage, prompt_text,
+use switchyard_llm_client::{
+    CallFailure, ClientRouter, RunObservation, RunObserver, TranslatingLlmClient,
 };
+use switchyard_protocol::{Decision, LlmClientError, Metadata, ModelId, Request, Usage};
 use tokio::net::{TcpListener, TcpSocket};
 use tokio::task;
 use tracing::{Instrument, Level};
@@ -462,6 +462,54 @@ struct RequestStart(Instant);
 /// Routing-log marker distinguishing classifier and judge calls from answer calls.
 const CLASSIFIER_TIER: &str = "classifier";
 
+/// Per-request stats hook. Recoverable answer-call failures stay pending until
+/// the next answer call (fallback) or [`StatsRunObserver::record_unrecovered_failure`].
+struct StatsRunObserver {
+    observer: RunObserver,
+    pending: Arc<Mutex<Option<ModelId>>>,
+    recorded_fallback: Arc<Mutex<bool>>,
+    stats: StatsAccumulator,
+}
+
+impl StatsRunObserver {
+    fn callback(&self) -> RunObserver {
+        Arc::clone(&self.observer)
+    }
+
+    /// The last recoverable failure was terminal: no later target served the request.
+    fn record_unrecovered_failure(&self) {
+        if let Some(model) = self.pending.lock().take() {
+            self.stats.record_error(model);
+        }
+    }
+
+    /// Counts a session-remembered overflow that skipped the evicted target
+    /// without calling it again. In-request hops are already recorded.
+    fn record_session_skip_fallback(&self, decision: Option<&Decision>) {
+        if *self.recorded_fallback.lock() {
+            return;
+        }
+        let Some(from) = fallback_source_model(decision.and_then(Decision::reasoning)) else {
+            return;
+        };
+        self.stats.record_fallback(from);
+        *self.recorded_fallback.lock() = true;
+    }
+}
+
+/// The overflowed or unavailable model named in a fallback decision, if any.
+fn fallback_source_model(reasoning: Option<&str>) -> Option<ModelId> {
+    let text = reasoning?;
+    let (from, _) = text.split_once("; fell back to ")?;
+    let from = from
+        .strip_suffix(" exceeded its context window")
+        .or_else(|| from.strip_suffix(" was unavailable"))?;
+    if from.is_empty() {
+        return None;
+    }
+    Some(ModelId::from(from))
+}
+
 /// Maps answer-call observations to backend stats, routing calls to classifier/judge
 /// stats, and records routing overhead once the algorithm run completes.
 ///
@@ -472,15 +520,26 @@ const CLASSIFIER_TIER: &str = "classifier";
 fn stats_observer(
     stats: StatsAccumulator,
     classifier_log: Option<(SharedRoutingLog, routing_log::RoutingLogContext)>,
-) -> RunObserver {
-    Arc::new(move |observation| match observation {
+) -> StatsRunObserver {
+    let pending = Arc::new(Mutex::new(None));
+    let recorded_fallback = Arc::new(Mutex::new(false));
+    let observer_stats = stats.clone();
+    let observer_pending = Arc::clone(&pending);
+    let observer_recorded = Arc::clone(&recorded_fallback);
+    let observer = Arc::new(move |observation| match observation {
         RunObservation::LlmCall(call) => {
             let latency_ms = call.duration.as_secs_f64() * 1_000.0;
             if call.is_answer_call {
+                if let Some(previous) = observer_pending.lock().take() {
+                    observer_stats.record_fallback(previous);
+                    *observer_recorded.lock() = true;
+                }
                 if call.is_success {
-                    stats.record_success(&call.selected_model, latency_ms);
+                    observer_stats.record_success(&call.selected_model, latency_ms);
+                } else if call.failure.is_some_and(CallFailure::is_recoverable) {
+                    *observer_pending.lock() = Some(call.selected_model);
                 } else {
-                    stats.record_error(&call.selected_model);
+                    observer_stats.record_error(&call.selected_model);
                 }
             } else if call.is_success {
                 if let (Some((log, context)), Some(usage)) =
@@ -493,19 +552,25 @@ fn stats_observer(
                         usage,
                     );
                 }
-                stats.record_classifier_success(
+                observer_stats.record_classifier_success(
                     call.selected_model,
                     call.usage.as_ref().map(usage_metrics::token_usage),
                     latency_ms,
                 );
             } else {
-                stats.record_classifier_error(call.selected_model);
+                observer_stats.record_classifier_error(call.selected_model);
             }
         }
         RunObservation::RoutingOverhead(duration) => {
-            stats.record_routing_overhead(duration.as_secs_f64() * 1_000.0);
+            observer_stats.record_routing_overhead(duration.as_secs_f64() * 1_000.0);
         }
-    })
+    });
+    StatsRunObserver {
+        observer,
+        pending,
+        recorded_fallback,
+        stats,
+    }
 }
 
 /// Stamps the ingress instant into request extensions. Runs as a router layer,
@@ -756,7 +821,7 @@ async fn handle_llm_request(
         Ok(resolved) => resolved,
         Err(response) => return response,
     };
-    let prompt = prompt_text(&request.llm_request);
+    let prompt = live::last_user_text(&request.llm_request);
     let (system_chars, tool_chars) = request
         .raw_request
         .as_ref()
@@ -777,26 +842,39 @@ async fn handle_llm_request(
                 .unwrap_or(0),
             system_chars,
             tool_chars,
+            session_id: request
+                .metadata
+                .as_ref()
+                .and_then(|metadata| metadata.session_id.clone()),
+            opening: live::opening_task_text(&request.llm_request),
         },
     );
     let algorithm = Arc::clone(&route.algorithm);
     let client_router = route.target_clients.clone();
-    let observer = stats_observer(
+    let stats_run = stats_observer(
         state.stats.clone(),
         state.routing_log.clone().zip(routing_log_context.clone()),
     );
-    let (trace, response) =
-        match switchyard_llm_client::run(algorithm, client_router, request, Some(observer)).await {
-            Ok(result) => result,
-            Err(error) => {
-                state.live().finish(live_id, 502, None, started.0);
-                return algorithm_error(error);
-            }
-        };
+    let (trace, response) = match switchyard_llm_client::run(
+        algorithm,
+        client_router,
+        request,
+        Some(stats_run.callback()),
+    )
+    .await
+    {
+        Ok(result) => result,
+        Err(error) => {
+            stats_run.record_unrecovered_failure();
+            state.live().finish(live_id, 502, None, started.0, None);
+            return algorithm_error(error);
+        }
+    };
     // Metrics, response body, and routing header all read the same decision, so
     // the model they name can never disagree. An empty trace leaves the body with
     // the id the upstream reported.
     let decision = trace.last();
+    stats_run.record_session_skip_fallback(decision);
     let response = if let Some(decision) = decision {
         let cache_eligible = cache_probe
             .as_ref()
@@ -806,11 +884,9 @@ async fn handle_llm_request(
                     .prefix_eligibility(decision.selected_model_id(), probe)
             })
             .unwrap_or(0.0);
-        state.live().set_decision(
-            live_id,
-            decision.selected_model_id(),
-            decision.reasoning(),
-        );
+        state
+            .live()
+            .set_decision(live_id, decision.selected_model_id(), decision.reasoning());
         let live = Some((state.live().clone(), live_id));
         usage_metrics::observe(
             response,
@@ -822,7 +898,7 @@ async fn handle_llm_request(
             live,
         )
     } else {
-        state.live().finish(live_id, 200, None, started.0);
+        state.live().finish(live_id, 200, None, started.0, None);
         response
     };
 
@@ -1440,7 +1516,7 @@ fn endpoint_listing(has_routing_log: bool, has_admin: bool) -> String {
 
 #[cfg(test)]
 mod tests {
-    use switchyard_llm_client::LlmCallObservation;
+    use switchyard_llm_client::{CallFailure, LlmCallObservation};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::sync::{Notify, oneshot};
 
@@ -1457,13 +1533,15 @@ mod tests {
         let mut headers = HeaderMap::new();
         headers.insert("proxy_x_session_id", "session-1".parse().expect("header"));
         let context = routing_log::RoutingLogContext::from_headers(&headers);
-        let observer = stats_observer(StatsAccumulator::default(), Some((log.clone(), context)));
+        let stats_run = stats_observer(StatsAccumulator::default(), Some((log.clone(), context)));
+        let observer = stats_run.callback();
 
         let call = |model: &str, is_answer_call: bool| {
             RunObservation::LlmCall(LlmCallObservation {
                 selected_model: ModelId::from(model),
                 is_answer_call,
                 is_success: true,
+                failure: None,
                 duration: Duration::from_millis(3),
                 usage: Some(Usage {
                     input_tokens: Some(100),
@@ -1484,6 +1562,111 @@ mod tests {
         assert_eq!(snapshot["models"]["judge-model"]["prompt_tokens"], 100);
         assert_eq!(snapshot["models"]["judge-model"]["completion_tokens"], 7);
         assert!(snapshot["models"].get("routed-model").is_none());
+    }
+
+    fn answer_call(model: &str, is_success: bool, failure: Option<CallFailure>) -> RunObservation {
+        RunObservation::LlmCall(LlmCallObservation {
+            selected_model: ModelId::from(model),
+            is_answer_call: true,
+            is_success,
+            failure,
+            duration: Duration::from_millis(3),
+            usage: None,
+        })
+    }
+
+    #[test]
+    fn stats_observer_counts_recovered_overflow_as_fallback() {
+        let stats = StatsAccumulator::default();
+        let run = stats_observer(stats.clone(), None);
+        let observer = run.callback();
+        observer(answer_call(
+            "model/weak",
+            false,
+            Some(CallFailure::ContextWindow),
+        ));
+        observer(answer_call("model/strong", true, None));
+
+        let snapshot = stats.snapshot();
+        assert_eq!(snapshot.total_requests, 1);
+        assert_eq!(snapshot.total_errors, 0);
+        assert_eq!(snapshot.total_fallbacks, 1);
+        assert_eq!(snapshot.models["model/weak"].fallbacks, 1);
+        assert_eq!(snapshot.models["model/weak"].errors, 0);
+        assert_eq!(snapshot.models["model/weak"].health, "ok");
+        assert_eq!(snapshot.models["model/strong"].calls, 1);
+        assert_eq!(snapshot.models["model/strong"].health, "ok");
+    }
+
+    #[test]
+    fn stats_observer_counts_terminal_overflow_as_error() {
+        let stats = StatsAccumulator::default();
+        let run = stats_observer(stats.clone(), None);
+        let observer = run.callback();
+        observer(answer_call(
+            "model/weak",
+            false,
+            Some(CallFailure::ContextWindow),
+        ));
+        observer(answer_call(
+            "model/strong",
+            false,
+            Some(CallFailure::ContextWindow),
+        ));
+        run.record_unrecovered_failure();
+
+        let snapshot = stats.snapshot();
+        assert_eq!(snapshot.total_fallbacks, 1);
+        assert_eq!(snapshot.total_errors, 1);
+        assert_eq!(snapshot.models["model/weak"].fallbacks, 1);
+        assert_eq!(snapshot.models["model/weak"].health, "ok");
+        assert_eq!(snapshot.models["model/strong"].errors, 1);
+        assert_eq!(snapshot.models["model/strong"].health, "error");
+    }
+
+    #[test]
+    fn fallback_source_model_reads_hop_and_skip_reasoning() {
+        assert_eq!(
+            fallback_source_model(Some(
+                "model/weak exceeded its context window; fell back to model/strong"
+            )),
+            Some(ModelId::from("model/weak"))
+        );
+        assert_eq!(
+            fallback_source_model(Some(
+                "model/weak exceeded its context window; fell back to model/strong (fallback reason: context_window)"
+            )),
+            Some(ModelId::from("model/weak"))
+        );
+        assert_eq!(
+            fallback_source_model(Some(
+                "model/weak was unavailable; fell back to model/strong (fallback reason: unavailable)"
+            )),
+            Some(ModelId::from("model/weak"))
+        );
+        assert_eq!(
+            fallback_source_model(Some("stage_router selected model/strong")),
+            None
+        );
+    }
+
+    #[test]
+    fn stats_observer_promotes_prior_overflow_when_next_call_is_a_hard_error() {
+        let stats = StatsAccumulator::default();
+        let run = stats_observer(stats.clone(), None);
+        let observer = run.callback();
+        observer(answer_call(
+            "model/weak",
+            false,
+            Some(CallFailure::Unavailable),
+        ));
+        observer(answer_call("model/strong", false, Some(CallFailure::Other)));
+
+        let snapshot = stats.snapshot();
+        assert_eq!(snapshot.total_fallbacks, 1);
+        assert_eq!(snapshot.total_errors, 1);
+        assert_eq!(snapshot.models["model/weak"].fallbacks, 1);
+        assert_eq!(snapshot.models["model/strong"].errors, 1);
     }
 
     #[derive(Clone)]

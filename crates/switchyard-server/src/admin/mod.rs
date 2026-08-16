@@ -14,7 +14,7 @@ use std::sync::Arc;
 use axum::extract::{Path as PathParam, State};
 use axum::http::header::{CONTENT_TYPE, COOKIE, HOST, LOCATION, ORIGIN, SET_COOKIE};
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
-use axum::response::{IntoResponse, Response};
+use axum::response::{IntoResponse, Redirect, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use parking_lot::Mutex;
@@ -379,7 +379,7 @@ async fn get_dashboard(State(state): State<ServerState>, headers: HeaderMap) -> 
         "health": {
             "status": health,
             "error_rate": error_rate,
-            "active_requests": live.active.len(),
+            "active_requests": live.active_requests,
         },
         "forecast": {
             "tokens_per_hour": tokens_per_hour,
@@ -417,8 +417,8 @@ async fn dashboard_page(State(state): State<ServerState>, headers: HeaderMap) ->
     gated_page(&state, &headers, "dashboard.html")
 }
 
-async fn live_page(State(state): State<ServerState>, headers: HeaderMap) -> Response {
-    gated_page(&state, &headers, "live.html")
+async fn live_page() -> Redirect {
+    Redirect::to("/admin/dashboard")
 }
 
 async fn users_page(State(state): State<ServerState>, headers: HeaderMap) -> Response {

@@ -12,7 +12,6 @@
       <h1>Switchyard admin</h1>
       <nav>
         <a href="/admin/dashboard">Dashboard</a>
-        <a href="/admin/live">Live</a>
         <a href="/admin" class="active">Deployment</a>
         <a href="/admin/users" id="users-link">Users</a>
         <a href="#" id="logout">Sign out</a>
@@ -149,6 +148,16 @@
       return `<p class="type-note">${text}</p>`;
     }
 
+    function pinFields(route) {
+      return `<div class="pin-flow">
+          <h3>Pinning</h3>
+          <p>The first turn is routed as usual. That target is stored for the conversation. Later turns skip another pick or judge call and stay on that model, so follow-ups and tool use keep one flow instead of flipping mid-task.</p>
+          <p>The pin lives in this process and is forgotten on restart. A session id is the preferred key. Pin by first message is only a fallback when the client sends none.</p>
+        </div>`
+        + field("Pin conversation", `<select data-k="session_affinity">${selectHtml(String(!!route.session_affinity), ["false", "true"])}</select>`, "false (default): decide again on every call. A conversation can change models between turns. true: reuse the first decision for later turns that share a session.")
+        + field("Pin by first message", `<select data-k="message_hash_fallback">${selectHtml(String(!!route.message_hash_fallback), ["false", "true"])}</select>`, "Only used when Pin conversation is true and the client sends no session id. Follow-ups that still include the opening user text stay pinned. Open WebUI usually needs this. Unrelated chats that start with the same text would share the pin.");
+    }
+
     function render() {
       renderClients();
       renderTargets();
@@ -250,6 +259,9 @@
           if (key === "mode" && value === "custom") {
             applyCustomClassifierSample(obj, targetNames(), false);
           }
+          if (key === "type" && value === "stage_router") {
+            applyStageRouterDefaults(obj, targetNames(), false);
+          }
           extra.innerHTML = routeExtraHtml(obj, targetNames());
           return;
         }
@@ -277,7 +289,8 @@
         return typeNote("Weighted pick among targets. Use for A/B tests and cost experiments.")
           + field("Targets (comma names)", `<input data-k="targets" value="${escapeAttr(listValue(route.targets))}">`, "Local target names, in order, e.g. strong, weak.")
           + field("Weights", `<input data-k="weights" value="${escapeAttr(listValue(route.weights))}">`, "Relative weights in the same order. They do not need to sum to 1. Leave empty for equal odds.")
-          + field("Seed", `<input data-k="seed" value="${escapeAttr(route.seed ?? "")}">`, "Optional. Same seed and call order reproduces the same sequence.");
+          + field("Seed", `<input data-k="seed" value="${escapeAttr(route.seed ?? "")}">`, "Optional. Same seed and call order reproduces the same sequence.")
+          + pinFields(route);
       }
       if (route.type === "llm_classifier") {
         const mode = route.mode || (route.escalation ? "escalation" : "capability");
@@ -293,8 +306,7 @@
             + field("Prompt", `<textarea data-k="prompt">${escapeHtml(route.prompt || "")}</textarea>`, "Judge system prompt. Do not paste the schema here; Switchyard sends it as structured output.")
             + field("Response schema", `<textarea data-k="response_schema">${escapeHtml(route.response_schema || "")}</textarea>`, "Inner JSON Schema. The enum lists the same target names as above.")
             + field("Policy selector", `<input data-k="policy.selector" value="${escapeAttr((route.policy && route.policy.selector) || "/target")}">`, "JSON Pointer to the chosen target name. The sample uses /target.")
-            + field("Pin conversation", `<select data-k="session_affinity">${selectHtml(String(!!route.session_affinity), ["false", "true"])}</select>`, "false (default): judge every call. true: reuse the first decision for later turns in the same session.")
-            + field("Pin by first message", `<select data-k="message_hash_fallback">${selectHtml(String(!!route.message_hash_fallback), ["false", "true"])}</select>`, "Only used when Pin conversation is true and the client sends no session id. Open WebUI usually needs this if you pin.")
+            + pinFields(route)
             + `<p class="field-actions"><button type="button" class="secondary" data-fill-custom>Fill sample from current targets</button></p>`;
         } else {
           html += field("Strong target", `<select data-k="strong_target">${t(route.strong_target)}</select>`, "Capable / expensive tier. Also the fail-open destination if the judge is unusable.")
@@ -302,8 +314,7 @@
           if (mode === "capability") {
             html += field("base_threshold", `<input data-k="base_threshold" value="${escapeAttr(route.base_threshold ?? 0.5)}">`, "Lowest p_solve that still routes to the weak target. Raise this to send more traffic to strong.")
               + field("threshold_step", `<input data-k="threshold_step" value="${escapeAttr(route.threshold_step ?? 0)}">`, "Added once for uncertain/unmatched verdicts and twice for unsupported. base + 2×step must be ≤ 1.")
-              + field("Pin conversation", `<select data-k="session_affinity">${selectHtml(String(!!route.session_affinity), ["false", "true"])}</select>`, "false (default): judge every call. true: reuse the first decision for later turns in the same session.")
-              + field("Pin by first message", `<select data-k="message_hash_fallback">${selectHtml(String(!!route.message_hash_fallback), ["false", "true"])}</select>`, "Only used when Pin conversation is true and the client sends no session id.");
+              + pinFields(route);
           } else {
             route.escalation ||= {};
             html += field("confirmations", `<input data-k="escalation.confirmations" value="${escapeAttr(route.escalation.confirmations ?? 2)}">`, "Consecutive escalate verdicts required to latch the session onto strong. Values above 1 need a session id.")
@@ -314,16 +325,17 @@
         return html;
       }
       if (route.type === "stage_router") {
-        return typeNote("Scores recent tool results (errors, spinning, writes landing) and picks capable vs efficient without a judge on most turns.")
-          + field("Capable target", `<select data-k="capable_target">${t(route.capable_target)}</select>`, "Tier for exploration, errors, and hard reasoning.")
-          + field("Efficient target", `<select data-k="efficient_target">${t(route.efficient_target)}</select>`, "Tier for settled, mechanical turns.")
-          + field("Picker", `<select data-k="picker">${selectHtml(route.picker || "efficient_first", STAGE_PICKERS)}</select>`, optionHelp(STAGE_PICKERS))
-          + field("confidence_threshold", `<input data-k="confidence_threshold" value="${escapeAttr(route.confidence_threshold ?? 0.5)}">`, "How sure the signals must be before leaving the picker default. 0.5 is the usual starting point.")
-          + field("recent_turn_window", `<input data-k="recent_turn_window" value="${escapeAttr(route.recent_turn_window ?? "")}">`, "How many trailing tool results feed the signals. Default 3 if unset.")
-          + field("capable_system_prompt", `<textarea data-k="capable_system_prompt">${escapeHtml(route.capable_system_prompt || "")}</textarea>`, "Optional system prompt added when the capable tier serves.")
-          + field("efficient_system_prompt", `<textarea data-k="efficient_system_prompt">${escapeHtml(route.efficient_system_prompt || "")}</textarea>`, "Optional system prompt added when the efficient tier serves.")
+        applyStageRouterDefaults(route, targets, false);
+        return typeNote("Scores recent tool results (errors, spinning, writes landing) and picks capable vs efficient without a judge on most turns. Recommended starting point: <code>efficient_first</code>, confidence <code>0.5</code>, a 3-turn window, documented per-tier prompts, and no classifier.")
+          + field("Capable target", `<select data-k="capable_target">${t(route.capable_target)}</select>`, "Tier for exploration, errors, and hard reasoning. Pre-filled from a strong/capable-style target name when one exists.")
+          + field("Efficient target", `<select data-k="efficient_target">${t(route.efficient_target)}</select>`, "Tier for settled, mechanical turns. Pre-filled from a weak/efficient-style target name when one exists.")
+          + field("Picker", `<select data-k="picker">${selectHtml(route.picker, STAGE_PICKERS)}</select>`, optionHelp(STAGE_PICKERS))
+          + field("confidence_threshold", `<input data-k="confidence_threshold" value="${escapeAttr(route.confidence_threshold)}">`, "How sure the signals must be before leaving the picker default. 0.5 is the documented starting point from SWE-Bench Pro calibration.")
+          + field("recent_turn_window", `<input data-k="recent_turn_window" value="${escapeAttr(route.recent_turn_window)}">`, "How many trailing tool results feed the signals. 3 is the documented default.")
+          + field("capable_system_prompt", `<textarea data-k="capable_system_prompt">${escapeHtml(route.capable_system_prompt || "")}</textarea>`, "System prompt added when the capable tier serves. Pre-filled with the documented example.")
+          + field("efficient_system_prompt", `<textarea data-k="efficient_system_prompt">${escapeHtml(route.efficient_system_prompt || "")}</textarea>`, "System prompt added when the efficient tier serves. Pre-filled with the documented example.")
           + field("handoff escalation_note", `<input data-k="handoff_notes.escalation_note" value="${escapeAttr((route.handoff_notes && route.handoff_notes.escalation_note) || "")}">`, "Optional note handed only to the capable model on a signal-driven escalation. Omitted from TOML when empty.")
-          + field("classifier target", `<select data-k="classifier.target">${t(route.classifier && route.classifier.target)}</select>`, "Optional judge for turns below the confidence threshold. Leave empty to stay on the picker default.")
+          + field("classifier target", `<select data-k="classifier.target">${t(route.classifier && route.classifier.target)}</select>`, "Optional judge for turns below the confidence threshold. Leave empty for the recommended signals-only setup.")
           + field("classifier base_threshold", `<input data-k="classifier.base_threshold" value="${escapeAttr((route.classifier && route.classifier.base_threshold) || "")}">`, "If a fallback classifier is set, lowest p_solve that still picks the efficient tier.");
       }
       return "";
@@ -331,6 +343,45 @@
 
     function listValue(value) {
       return Array.isArray(value) ? value.join(", ") : (value || "");
+    }
+
+    function applyStageRouterDefaults(route, targetNames, force) {
+      const sample = stageRouterSample(targetNames);
+      if (force || !route.picker) route.picker = sample.picker;
+      if (force || route.confidence_threshold === undefined || route.confidence_threshold === "") {
+        route.confidence_threshold = sample.confidence_threshold;
+      }
+      if (force || route.recent_turn_window === undefined || route.recent_turn_window === "") {
+        route.recent_turn_window = sample.recent_turn_window;
+      }
+      if (force || !route.capable_target) {
+        route.capable_target = sample.capable_target || route.strong_target || "";
+      }
+      if (force || !route.efficient_target) {
+        route.efficient_target = sample.efficient_target || route.weak_target || "";
+      }
+      if (force || !route.capable_system_prompt) {
+        route.capable_system_prompt = sample.capable_system_prompt;
+      }
+      if (force || !route.efficient_system_prompt) {
+        route.efficient_system_prompt = sample.efficient_system_prompt;
+      }
+    }
+
+    function stageRouterSample(targetNames) {
+      const names = (targetNames || []).filter(Boolean);
+      const cheaper = names.find((name) => /weak|efficient|fast|small|lite/i.test(name)) || names[0] || "";
+      const stronger = [...names].reverse().find((name) => /strong|capable|premium|large|opus/i.test(name))
+        || names[names.length - 1] || "";
+      return {
+        picker: "efficient_first",
+        confidence_threshold: 0.5,
+        recent_turn_window: 3,
+        capable_target: stronger,
+        efficient_target: cheaper,
+        capable_system_prompt: "diagnose before you edit",
+        efficient_system_prompt: "follow the settled plan",
+      };
     }
 
     function applyCustomClassifierSample(route, targetNames, force) {
@@ -471,7 +522,7 @@
                 new: document.getElementById("new-pass").value,
               },
             });
-            window.location.reload();
+            window.location.href = "/admin/dashboard";
           } catch (error) {
             status.textContent = error.message;
             status.className = "status err";
