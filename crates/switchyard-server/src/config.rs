@@ -348,6 +348,12 @@ enum RouteConfig {
         targets: Vec<String>,
         weights: Option<Vec<f64>>,
         seed: Option<u64>,
+        /// Reuses a session's first random pick on later turns.
+        #[serde(default)]
+        session_affinity: bool,
+        /// Keys affinity on the first user message. Requires `session_affinity`.
+        #[serde(default)]
+        message_hash_fallback: bool,
     },
     Passthrough {
         id: ModelId,
@@ -825,12 +831,20 @@ fn build_algorithm(
             targets: names,
             weights,
             seed,
+            session_affinity,
+            message_hash_fallback,
             ..
         } => {
             let target_set =
                 resolve_targets(route_name, names.iter().map(String::as_str), targets)?;
-            let algorithm = Random::new(target_set, weights.clone(), *seed)
-                .map_err(|error| ServerError::new(format!("random route {route_name}: {error}")))?;
+            let algorithm = Random::with_affinity(
+                target_set,
+                weights.clone(),
+                *seed,
+                *session_affinity,
+                *message_hash_fallback,
+            )
+            .map_err(|error| ServerError::new(format!("random route {route_name}: {error}")))?;
             Ok(Arc::new(algorithm))
         }
         RouteConfig::Passthrough { target, .. } => {
@@ -1422,6 +1436,29 @@ target = "azure"
         );
         server_state_from_toml(&configured)?;
         Ok(())
+    }
+
+    #[test]
+    fn accepts_random_session_affinity_with_message_hash_fallback() -> ServerResult<()> {
+        let configured = VALID_CONFIG.replace(
+            "targets = [\"strong\", \"weak\"]",
+            "targets = [\"strong\", \"weak\"]\nsession_affinity = true\nmessage_hash_fallback = true",
+        );
+        server_state_from_toml(&configured)?;
+        Ok(())
+    }
+
+    #[test]
+    fn rejects_random_message_hash_fallback_without_session_affinity() {
+        let configured = VALID_CONFIG.replace(
+            "targets = [\"strong\", \"weak\"]",
+            "targets = [\"strong\", \"weak\"]\nmessage_hash_fallback = true",
+        );
+        assert!(
+            error_message(&configured).contains("message_hash_fallback requires session_affinity"),
+            "{}",
+            error_message(&configured)
+        );
     }
 
     #[test]

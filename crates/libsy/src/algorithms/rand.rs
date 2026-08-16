@@ -1,10 +1,11 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-//! Random routing as a stateless [`FallThrough`] composition.
+//! Random routing as a [`FallThrough`] composition.
 //!
 //! [`RandomClassifier`] selects one target; [`FallThrough`] owns the common
-//! processor/classifier/target-call orchestration.
+//! processor/classifier/target-call orchestration. Optional session affinity
+//! retains that first pick for later turns.
 
 use std::collections::BTreeSet;
 use std::sync::Arc;
@@ -16,6 +17,7 @@ use rand::distr::{Distribution, weighted::WeightedIndex};
 use rand::rngs::StdRng;
 
 use crate::algorithms::fall_through::FallThrough;
+use crate::algorithms::util::affinity::AffinityRouter;
 use crate::core::algorithm::{Algorithm, Driver};
 use crate::core::classifier::{Classification, Classifier, Score};
 use crate::{LibsyError, Result};
@@ -123,7 +125,10 @@ where
     }
 }
 
-/// Random router implemented as a stateless fall-through composition.
+/// Random router implemented as a fall-through composition.
+///
+/// Selection is stateless unless session affinity is enabled, in which case the
+/// first pick is retained for later turns that share a session identity.
 pub struct Random {
     inner: FallThrough<()>,
 }
@@ -139,12 +144,51 @@ impl Random {
         weights: Option<Vec<f64>>,
         seed: Option<u64>,
     ) -> Result<Self> {
+        Self::with_affinity(targets, weights, seed, false, false)
+    }
+
+    /// Creates a router over `targets`, optionally pinning the first pick to the session.
+    ///
+    /// When `session_affinity` is set, later turns that share a session id reuse the first
+    /// random selection. `message_hash_fallback` keys that pin on the first user message
+    /// when the request has no session id.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when targets or weights are invalid for [`RandomClassifier`], or when
+    /// `message_hash_fallback` is set without `session_affinity`.
+    pub fn with_affinity(
+        targets: Vec<ModelId>,
+        weights: Option<Vec<f64>>,
+        seed: Option<u64>,
+        session_affinity: bool,
+        message_hash_fallback: bool,
+    ) -> Result<Self> {
+        if message_hash_fallback && !session_affinity {
+            return Err(LibsyError::AlgorithmError {
+                message: "message_hash_fallback requires session_affinity".to_string(),
+            });
+        }
         let classifier = Arc::new(RandomClassifier::new(targets.clone(), weights, seed)?);
-        let inner = FallThrough::<()>::new(targets)
+        // Affinity is registered first so a retained assignment short-circuits the random pick.
+        // Both roles share one Arc so the classifier reads what the processor wrote.
+        let mut inner = FallThrough::<()>::new(targets)
             .with_name("random")
-            .with_decision_reason(random_decision_reason)
-            .with_classifier(classifier);
-        Ok(Self { inner })
+            .with_decision_reason(random_decision_reason);
+        if session_affinity {
+            let affinity = if message_hash_fallback {
+                AffinityRouter::new().with_message_hash_fallback()
+            } else {
+                AffinityRouter::new()
+            };
+            let affinity = Arc::new(affinity);
+            inner = inner
+                .with_processor(affinity.clone())
+                .with_classifier(affinity);
+        }
+        Ok(Self {
+            inner: inner.with_classifier(classifier),
+        })
     }
 }
 
@@ -170,7 +214,6 @@ mod tests {
 
     use switchyard_protocol::{Metadata, completion_text, text_request};
 
-    use crate::algorithms::util::affinity::AffinityRouter;
     use crate::core::testing::{echo, test_drive};
     use switchyard_protocol::Request;
 
@@ -314,19 +357,13 @@ mod tests {
     #[tokio::test]
     async fn affinity_reuses_the_initial_random_selection() -> Result<()> {
         let names = ["a/model", "b/model"];
-        let affinity = Arc::new(AffinityRouter::new());
-        let random = Arc::new(RandomClassifier::new(
-            names.iter().map(|name| ModelId::from(*name)).collect(),
+        let algorithm: Arc<dyn Algorithm> = Arc::new(Random::with_affinity(
+            target_set(&names),
             None,
             Some(42),
+            true,
+            false,
         )?);
-        let algorithm: Arc<dyn Algorithm> = Arc::new(
-            FallThrough::<()>::new(target_set(&names))
-                .with_name("affinity_random")
-                .with_processor(affinity.clone())
-                .with_classifier(affinity.clone())
-                .with_classifier(random),
-        );
 
         let (_, first) =
             test_drive(algorithm.clone(), request_for_session("session-1"), echo()).await?;
@@ -336,28 +373,39 @@ mod tests {
             .map(completion_text)
             .unwrap_or_default();
 
-        let mut state = ();
-        let mut request = request_for_session("session-1");
-        let retained = affinity
-            .score(&mut state, &mut request, None)
-            .await?
-            .0
-            .argmax(false)?;
-        assert_eq!(
-            retained.map(|score| score.target),
-            Some(ModelId::from(selected.clone()))
-        );
-
-        let (_, second) = test_drive(algorithm, request_for_session("session-1"), echo()).await?;
-        assert_eq!(
-            second
-                .llm_response
-                .as_agg()
-                .map(completion_text)
-                .unwrap_or_default(),
-            selected
-        );
+        for _ in 0..20 {
+            let (_, later) =
+                test_drive(algorithm.clone(), request_for_session("session-1"), echo()).await?;
+            assert_eq!(
+                later
+                    .llm_response
+                    .as_agg()
+                    .map(completion_text)
+                    .unwrap_or_default(),
+                selected
+            );
+        }
         Ok(())
+    }
+
+    #[test]
+    fn message_hash_fallback_requires_session_affinity() {
+        let error = match Random::with_affinity(
+            target_set(&["a/model", "b/model"]),
+            None,
+            None,
+            false,
+            true,
+        ) {
+            Ok(_) => panic!("message_hash_fallback without session_affinity must fail"),
+            Err(error) => error,
+        };
+        assert!(
+            error
+                .to_string()
+                .contains("message_hash_fallback requires session_affinity"),
+            "{error}"
+        );
     }
 
     #[test]

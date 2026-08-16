@@ -73,7 +73,10 @@ split. More generally:
 
 Selection is independent for each request, so short runs may not match the
 configured proportions exactly. Separate turns in the same conversation can
-therefore use different targets.
+therefore use different targets. Set `session_affinity = true` to reuse the
+first pick for later turns in the same session. Add
+`message_hash_fallback = true` when clients omit a session id and you still
+want that pin, keyed on the first user message.
 
 ## Run the route
 

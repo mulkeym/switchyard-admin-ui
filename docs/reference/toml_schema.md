@@ -107,6 +107,8 @@ Splits traffic across targets. See
 | `targets` | Yes | — | Target names to choose from. |
 | `weights` | No | equal | Finite, non-negative relative weights in `targets` order, with at least one positive value. Invalid weights are rejected at load time. |
 | `seed` | No | unset | Reproduces the selection sequence. |
+| `session_affinity` | No | `false` | Reuses a session's first random pick on later turns. |
+| `message_hash_fallback` | No | `false` | Keys affinity on the first user message. Requires `session_affinity`. |
 
 ### `llm_classifier`
 
